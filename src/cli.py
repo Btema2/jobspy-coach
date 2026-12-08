@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from src.bot.auth import MAX_MEMBERS, PAIRING_TTL_SECONDS, Authorizer, MemberLimitReached, NotPaired, format_code
 from src.bot.bootstrap import InitOptions, TyperPrompter, http_validators, run_init
 from src.bot.conversation_store import ConversationStore
 from src.bot.state import BotStateStore
@@ -198,10 +199,47 @@ def bot_unpair() -> None:
             raise _fail(f"cannot update .env ({type(exc).__name__}); the pairing was cleared") from None
     console.print(
         "Unpaired. Alerts stop until you pair again: run jobspy-coach init and send the new code. "
-        "Restart the daemon if it is running.",
+        "Restart the daemon if it is running. Every member was removed.",
         markup=False,
         soft_wrap=True,
     )
+
+
+@bot_app.command("invite")
+def bot_invite() -> None:
+    """Print a one-time code that adds one more person to the bot (they share the profile and the chat)."""
+    settings = get_settings()
+    db = Database(settings.db_path)
+    db.init_db()
+    try:
+        code = Authorizer(BotStateStore(db)).issue_invite()
+    except NotPaired:
+        raise _fail("nobody is paired yet; run jobspy-coach init first") from None
+    except MemberLimitReached:
+        raise _fail(f"the bot already has {MAX_MEMBERS} members; remove one with /remove_member first") from None
+    console.print(
+        f"The new person sends /start {format_code(code)} to the bot in a private chat within "
+        f"{PAIRING_TTL_SECONDS // 60} minutes (the daemon must be running). They share the profile and see "
+        "everything the bot sends. If pairing was locked after 5 wrong codes, restart the daemon first, or send "
+        "/invite in the bot instead.",
+        markup=False,
+        soft_wrap=True,
+    )
+
+
+@bot_app.command("members")
+def bot_members() -> None:
+    """List the people who share the bot (the owner first)."""
+    settings = get_settings()
+    db = Database(settings.db_path)
+    db.init_db()
+    members = BotStateStore(db).list_members()
+    if not members:
+        console.print("No one is paired. Run jobspy-coach init to pair.", markup=False)
+        return
+    for number, member in enumerate(members, 1):
+        since = "owner" if member.owner else "since " + (member.added_at or "")[:10]
+        console.print(f"{number}. {member.name or '(no name)'} ({since})", markup=False, highlight=False)
 
 
 @profile_app.command("preview")

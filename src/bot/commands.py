@@ -90,11 +90,15 @@ COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("requeue", "Re-check dropped vacancies: /requeue [thresholds]"),
     ("stats", "Show 7-day search statistics per role"),
     ("test", "Try a role search: /test role"),
+    ("invite", "Add a person: get a one-time invite code"),
+    ("members", "List the people who share this bot"),
+    ("remove_member", "Remove a person: /remove_member number"),
 )
 
 MUTATING_COMMANDS = frozenset({
     "/add_role", "/remove_role", "/add_market", "/exclude", "/threshold", "/pause", "/resume", "/run_now",
     "/undo", "/restore", "/requeue", "/setup", "/test", "/ok", "/cancel", "/digest",
+    "/invite", "/remove_member",
 })
 
 _KIND_ORDER = ("block", "soft", "seniority", "rescue")  # RULE_KINDS is a set: keep the listing stable
@@ -117,6 +121,10 @@ class BotContext:
     chat_llm: Optional[ChatLLM] = None  # the free-text path; None: plain text keeps the help hint
     # /digest: queues a one-off digest job and answers at once (started / busy / not ready); None: not ready.
     trigger_digest: Optional[Callable[[], str]] = None
+    # /invite: the authorizer's ``issue_invite`` (a plain code; raises NotPaired / MemberLimitReached).
+    issue_invite: Optional[Callable[[], str]] = None
+    # A member joined or was removed: the daemon refreshes the fan-out and the alert recipients.
+    on_member_change: Optional[Callable[[], None]] = None
 
 
 def market_from_match(match: CountryMatch, remote: bool, remote_only: bool) -> Market:
@@ -193,6 +201,7 @@ class CommandRouter:
         self._handlers: Dict[str, _Handler] = {}
         self._callbacks: List[Tuple[str, _Handler]] = []
         self._text_handler: Optional[Callable[[Update], Optional[List[OutgoingMessage]]]] = None
+        self._bot_username: Optional[str] = None
         for name, handler in (
             ("help", self._help), ("start", self._help), ("profile", self._profile), ("roles", self._roles),
             ("markets", self._markets), ("exclusions", self._exclusions), ("preview", self._preview),
@@ -202,6 +211,7 @@ class CommandRouter:
             ("digest", self._digest),
             ("undo", self._undo), ("history", self._history), ("restore", self._restore),
             ("requeue", self._requeue),
+            ("invite", self._invite), ("members", self._members), ("remove_member", self._remove_member),
         ):
             self.register(name, handler)
         self._register_features()
@@ -566,6 +576,94 @@ class CommandRouter:
         if outcome == TRIGGER_BUSY:
             return _reply("A digest is already running.")
         return _reply("The daemon is not ready yet, try again in a minute.")
+
+    # --- members ------------------------------------------------------------------------
+
+    def _member_state(self):
+        from src.bot.state import BotStateStore  # state imports nothing from here; kept local like the features
+
+        return BotStateStore(self._db)
+
+    def _bot_name(self) -> Optional[str]:
+        """The bot's username for a start link (asked once; None when Telegram does not answer)."""
+        if self._bot_username is None:
+            try:
+                me = self.client.get_me()
+            except Exception as exc:
+                logger.debug("getMe failed: %s", type(exc).__name__)
+                return None
+            username = me.get("username") if isinstance(me, dict) else None
+            if isinstance(username, str) and username.replace("_", "").isalnum() and username.isascii():
+                self._bot_username = username
+        return self._bot_username
+
+    def _invite(self, update: Update) -> List[OutgoingMessage]:
+        from src.bot.auth import MAX_MEMBERS, MemberLimitReached, NotPaired, format_code, normalise_code
+
+        if self._ctx.issue_invite is None:
+            return _reply("Inviting is not available here; run jobspy-coach bot invite instead.")
+        try:
+            code = self._ctx.issue_invite()
+        except MemberLimitReached:
+            return _reply(f"This bot already has {MAX_MEMBERS} members. Remove one with /remove_member first.")
+        except NotPaired:
+            return _reply("Pair first with jobspy-coach init.")
+        shown = format_code(code)
+        lines = [f"Invite code: <code>{shown}</code> (valid for 15 minutes, single use)."]
+        username = self._bot_name()
+        if username:
+            lines.append(
+                f"The new person opens https://t.me/{username}?start={normalise_code(code)} and presses Start, "
+                f"or sends /start {shown} to the bot in a private chat."
+            )
+        else:
+            lines.append(f"The new person sends /start {shown} to this bot in a private chat.")
+        lines.append("They share this profile and see everything the bot sends here.")
+        return _reply("\n".join(lines))
+
+    @staticmethod
+    def _member_name(name: Optional[str]) -> str:
+        return esc(name) if name else "(no name)"
+
+    def _members(self, update: Update) -> List[OutgoingMessage]:
+        from src.bot.auth import MAX_MEMBERS
+
+        members = self._member_state().list_members()
+        lines = [f"Members ({len(members)} of {MAX_MEMBERS}):"]
+        for number, member in enumerate(members, 1):
+            since = "owner" if member.owner else "since " + self._stamp(member.added_at or "")[:10]
+            lines.append(f"{number}. {self._member_name(member.name)} ({since})")
+        lines.append("Add someone with /invite; remove someone with /remove_member number.")
+        return _reply("\n".join(lines))
+
+    def _remove_member(self, update: Update) -> List[OutgoingMessage]:
+        token = update.args.strip()
+        if not (token.isascii() and token.isdigit()) or len(token) > 3 or int(token) < 1:
+            return _reply("Usage: /remove_member number (see /members)")
+        number = int(token)
+        state = self._member_state()
+        members = state.list_members()
+        if number > len(members):
+            return _reply(f"There is no member {number}. See /members.")
+        member = members[number - 1]
+        if member.owner:
+            return _reply(
+                f"Member {number} is the owner: the shared conversation and the alerts belong to that chat. "
+                "To start over, run jobspy-coach bot unpair on the computer that runs the bot."
+            )
+        if not state.remove_member(member.user_id):
+            return _reply(f"There is no member {number}. See /members.")
+        logger.info("member removed (now %d members)", len(members) - 1)
+        if self._ctx.on_member_change is not None:
+            try:
+                self._ctx.on_member_change()
+            except Exception as exc:
+                logger.warning("member change hook failed: %s", type(exc).__name__)
+        try:
+            self.client.send_message(member.chat_id, "You were removed from this bot by the other members.")
+        except Exception as exc:
+            logger.debug("removal notice failed: %s", type(exc).__name__)
+        return _reply(f"Removed {self._member_name(member.name)}. They no longer receive messages from this bot.")
 
     # --- safety commands ----------------------------------------------------------------
 

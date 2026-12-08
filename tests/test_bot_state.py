@@ -1,6 +1,6 @@
 import sqlite3
 
-from src.bot.state import BotStateStore, Pairing, PairingCode
+from src.bot.state import BotStateStore, Member, Pairing, PairingCode
 from src.storage.db import Database
 
 
@@ -80,3 +80,79 @@ def test_wizard_json_roundtrip(tmp_path):
     assert store.get_wizard() == state
     store.set_wizard(None)
     assert store.get_wizard() is None
+
+
+# --- members (several people share one profile and one conversation) -------------------------------
+
+
+def test_no_members_without_pairing(tmp_path):
+    store = _store(tmp_path)
+    assert store.list_members() == []
+    assert store.is_member(7, 7) is False
+
+
+def test_owner_is_the_first_member(tmp_path):
+    store = _store(tmp_path)
+    store.set_pairing(7, 7)
+
+    assert store.list_members() == [Member(user_id=7, chat_id=7, name=None, owner=True, added_at=None)]
+    assert store.is_member(7, 7) is True
+    assert store.is_member(7, 8) is False  # the user in another chat (a group) is not that member
+
+
+def test_add_and_remove_members(tmp_path):
+    store = _store(tmp_path)
+    store.set_pairing(7, 7)
+    store.set_pairing_code("h", 1.0)
+    store.record_failed_attempt()
+
+    assert store.add_member(8, 8, "@second") is True
+    assert store.add_member(9, 9, None) is True
+    assert store.add_member(8, 8, "@again") is False  # already a member: nothing changes
+
+    members = store.list_members()
+    assert [(m.user_id, m.chat_id, m.name, m.owner) for m in members] == [
+        (7, 7, None, True), (8, 8, "@second", False), (9, 9, None, False),
+    ]
+    assert members[1].added_at
+    assert store.is_member(8, 8) and store.is_member(9, 9)
+    assert store.get_pairing_code() is None  # the code was used: single use
+
+    assert store.remove_member(8) is True
+    assert store.remove_member(8) is False
+    assert store.remove_member(7) is False  # the owner is never removed here
+    assert [m.user_id for m in store.list_members()] == [7, 9]
+    assert store.is_member(8, 8) is False
+
+
+def test_add_member_refuses_the_owner(tmp_path):
+    store = _store(tmp_path)
+    store.set_pairing(7, 7)
+    assert store.add_member(7, 7, "@owner") is False
+    assert len(store.list_members()) == 1
+
+
+def test_member_names_are_updated(tmp_path):
+    store = _store(tmp_path)
+    store.set_pairing(7, 7)
+    store.add_member(8, 8, "@old")
+
+    store.set_member_name(7, "@owner")
+    store.set_member_name(8, "@new")
+    store.set_member_name(99, "@stranger")  # not a member: nothing is written
+
+    assert [m.name for m in store.list_members()] == ["@owner", "@new"]
+
+
+def test_clear_pairing_removes_every_member(tmp_path):
+    store = _store(tmp_path)
+    store.set_pairing(7, 7)
+    store.set_member_name(7, "@owner")
+    store.add_member(8, 8, "@second")
+
+    store.clear_pairing()
+
+    assert store.list_members() == []
+    assert store.is_member(8, 8) is False
+    store.set_pairing(10, 10)
+    assert store.list_members()[0].name is None  # a new owner never inherits the old name

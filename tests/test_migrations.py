@@ -8,6 +8,8 @@ from src.storage.db import Database
 from src.storage.migrations import apply_migrations
 from tests.test_storage import _OLD_SCHEMA
 
+LATEST = migrations.MIGRATIONS[-1][0]
+
 _JOBS_NEW = {
     "source_query", "remote_status", "eval_raw_score",
     "eval_is_core_role", "eval_bonus_flag", "eval_hard_reject",
@@ -38,7 +40,7 @@ def test_fresh_db_has_foundations_schema(tmp_path: Path):
     assert _JOBS_NEW <= _cols(db_file, "jobs")
     assert _RUNS_NEW <= _cols(db_file, "scrape_runs")
     assert {"job_id", "query_key", "first_seen", "last_seen"} <= _cols(db_file, "job_hits")
-    assert _scalar(db_file, "SELECT MAX(version) FROM schema_version") == 5
+    assert _scalar(db_file, "SELECT MAX(version) FROM schema_version") == LATEST
     assert _scalar(
         db_file,
         "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='job_hits' "
@@ -65,7 +67,7 @@ def test_old_schema_db_keeps_rows_and_gains_schema(tmp_path: Path):
     assert job is not None and job.title == "t"
     assert _JOBS_NEW <= _cols(db_file, "jobs")
     assert _RUNS_NEW <= _cols(db_file, "scrape_runs")
-    assert _scalar(db_file, "SELECT COUNT(*) FROM schema_version") == 5
+    assert _scalar(db_file, "SELECT COUNT(*) FROM schema_version") == LATEST
     assert _scalar(db_file, "SELECT remote_status FROM jobs WHERE dedup_hash='h1'") == "unverified"
 
 
@@ -88,7 +90,7 @@ def test_init_db_is_safe_when_run_concurrently(tmp_path: Path):
         t.join(timeout=30)
 
     assert errors == []
-    assert _scalar(db_file, "SELECT COUNT(*) FROM schema_version") == 5
+    assert _scalar(db_file, "SELECT COUNT(*) FROM schema_version") == LATEST
 
 
 def test_existing_ensure_column_import_still_works():
@@ -109,7 +111,7 @@ def test_profile_tables_created(tmp_path: Path):
     assert {
         "profile", "roles", "role_terms", "markets", "pinned_queries", "rules", "profile_versions",
     } <= tables
-    assert _scalar(db_file, "SELECT MAX(version) FROM schema_version") == 5
+    assert _scalar(db_file, "SELECT MAX(version) FROM schema_version") == LATEST
 
 
 def _tables(db_file: Path) -> set:
@@ -145,9 +147,9 @@ def test_migration_5_creates_llm_tables_idempotent(tmp_path: Path):
     conn = sqlite3.connect(db_file)
     try:
         conn.execute("INSERT INTO conversation (chat_id, updated_at) VALUES (1, 0)")
-        assert apply_migrations(conn) == 5
+        assert apply_migrations(conn) == LATEST
         conn.execute("DELETE FROM schema_version WHERE version = 5")
-        assert apply_migrations(conn) == 5
+        assert apply_migrations(conn) == LATEST
         conn.commit()
         # the second run neither drops nor duplicates
         assert conn.execute("SELECT state FROM conversation WHERE chat_id = 1").fetchone()[0] == "idle"
@@ -168,9 +170,9 @@ def test_migration_4_creates_bot_state_single_row(tmp_path: Path):
         assert row["paired_user_id"] is None and row["paired_chat_id"] is None
         assert row["pairing_code_hash"] is None and row["pairing_expires_at"] is None
         assert row["wizard_state"] is None
-        assert apply_migrations(conn) == 5
+        assert apply_migrations(conn) == LATEST
         conn.execute("DELETE FROM schema_version WHERE version = 4")
-        assert apply_migrations(conn) == 5
+        assert apply_migrations(conn) == LATEST
         conn.commit()
     finally:
         conn.close()
@@ -206,7 +208,7 @@ def test_migration_3_rewrites_only_unedited_seed_text(tmp_path: Path):
     conn.execute("DELETE FROM schema_version WHERE version = 3")
     conn.commit()
 
-    assert apply_migrations(conn) == 5
+    assert apply_migrations(conn) == LATEST
     conn.commit()
     row = conn.execute(
         "SELECT version, core_role_definition, adjacent_role_definition, dealbreakers FROM profile"
@@ -249,3 +251,23 @@ def test_migration_3_rewrites_the_first_branch_3_wording_too(tmp_path: Path):
     apply_migrations(conn)
     assert conn.total_changes - before == 1  # idempotent: only the schema_version row
     conn.close()
+
+
+def test_migration_6_adds_bot_members_and_owner_name_idempotent(tmp_path: Path):
+    db_file = tmp_path / "m6.db"
+    Database(db_file).init_db()
+
+    assert LATEST == 6
+    assert _scalar(db_file, "SELECT name FROM schema_version WHERE version = 6") == "bot_members"
+    assert _cols(db_file, "bot_members") == {"user_id", "chat_id", "name", "added_at"}
+    assert "paired_name" in _cols(db_file, "bot_state")
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute("INSERT INTO bot_members (user_id, chat_id, name, added_at) VALUES (5, 5, 'x', 't')")
+        conn.execute("DELETE FROM schema_version WHERE version = 6")
+        assert apply_migrations(conn) == 6
+        conn.commit()
+        # the second run neither drops nor duplicates
+        assert conn.execute("SELECT COUNT(*) FROM bot_members").fetchone()[0] == 1
+    finally:
+        conn.close()

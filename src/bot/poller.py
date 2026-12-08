@@ -2,14 +2,20 @@
 
 Delivery is at-most-once: the update offset is persisted BEFORE anything of an update executes, so a crash or
 restart can lose a command (the user resends) but never replay a non-idempotent one such as ``/undo``.
-Nothing here logs message text, callback data, a token or a request URL; rejected updates are logged by id,
-kind and chat type only.
+Nothing here logs message text, callback data, a name, a token or a request URL; rejected updates are logged by
+id, kind and chat type only.
+
+Several members (``src/bot/auth.py``) share one conversation, keyed by the owner's chat id. An accepted update
+from any member is first shown to the other members (what they wrote, the button they pressed, a copy of the
+file they sent), then rewritten to the owner's chat id, so every handler sees one chat; the replies go to the
+owner's chat id and the fan-out client (``src/bot/fanout.py``) sends them to everyone.
 """
 import logging
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Callable, List, Protocol, Sequence, Set, Tuple
+from typing import Any, Callable, List, Optional, Protocol, Sequence, Set, Tuple
 
 from src.bot.auth import AuthDecision, Authorizer
 from src.bot.client import (
@@ -18,8 +24,8 @@ from src.bot.client import (
     TelegramRetryAfter,
     TelegramUnauthorized,
 )
-from src.bot.render import chunk_html
-from src.bot.state import BotStateStore
+from src.bot.render import chunk_html, esc
+from src.bot.state import BotStateStore, Member
 from src.bot.updates import OutgoingMessage, Update, parse_update
 from src.envfile import merge_env_file
 
@@ -30,6 +36,8 @@ STALE_SECONDS = 900
 MAX_BACKOFF_SECONDS = 60
 CONFLICT_BACKOFF_SECONDS = 30
 ERROR_REPLY = "Something went wrong; nothing was changed unless a diff was shown."
+UNNAMED_MEMBER = "A member"
+JOINED_NOTICE = "<b>{name}</b> joined. They see everything the bot sends here and can change the profile."
 
 
 class UnreadableUpdate(Exception):
@@ -53,10 +61,17 @@ class BotPoller:
         stop_event: threading.Event,
         env_path: Path,
         on_paired: Callable[[int], None] = lambda chat_id: None,
+        on_member_change: Callable[[], None] = lambda: None,
+        join_notes: Callable[[], Sequence[str]] = lambda: (),
         commands: Sequence[Tuple[str, str]] = (),
         clock: Callable[[], float] = time.time,
     ):
+        # ``client`` may be the fan-out client: replies to the owner's chat reach every member. Echoes and
+        # pairing replies go to one chat each, through the plain client underneath.
         self._client = client
+        self._direct: Any = getattr(client, "inner", client)
+        self._on_member_change = on_member_change
+        self._join_notes = join_notes
         self._state = state
         self._authorizer = authorizer
         self._router = router
@@ -150,14 +165,35 @@ class BotPoller:
 
     def _pair(self, update: Update) -> None:
         outcome = self._authorizer.try_pair(update)
-        if outcome.paired:
+        if outcome.paired and not outcome.added_member:  # the owner: the alert chat and a fresh conversation
             try:
                 merge_env_file(self._env_path, {"TELEGRAM_CHAT_ID": str(update.chat_id)})
             except OSError as exc:  # pairing stays; only the notifier's .env copy is missing
                 logger.warning("could not write TELEGRAM_CHAT_ID to .env: %s", type(exc).__name__)
             self._on_paired(update.chat_id)
-        if outcome.reply:
-            self._send(update.chat_id, [OutgoingMessage(outcome.reply)])
+        if outcome.added_member:
+            self._member_joined(update, outcome.reply)
+        elif outcome.reply:
+            self._send(update.chat_id, [OutgoingMessage(outcome.reply)], direct=True)
+
+    def _member_joined(self, update: Update, reply: Optional[str]) -> None:
+        """A further member: no ``.env`` change and no reset; the others are told, the fan-out refreshed."""
+        members = self._state.list_members()
+        logger.info("member added (now %d members)", len(members))
+        try:
+            self._on_member_change()
+        except Exception as exc:
+            logger.warning("member change hook failed: %s", type(exc).__name__)
+        notes = [OutgoingMessage(reply)] if reply else []
+        try:
+            notes.extend(OutgoingMessage(note) for note in self._join_notes())
+        except Exception as exc:
+            logger.warning("join notes failed: %s", type(exc).__name__)
+        self._send(update.chat_id, notes, direct=True)
+        notice = [OutgoingMessage(JOINED_NOTICE.format(name=esc(update.sender_name or UNNAMED_MEMBER)))]
+        for member in members:
+            if member.user_id != update.user_id:
+                self._send(member.chat_id, notice, direct=True)
 
     def _handle_accepted(self, update: Update) -> None:
         if update.kind == "callback" and update.callback_id:
@@ -165,6 +201,12 @@ class BotPoller:
                 self._client.answer_callback_query(update.callback_id)
             except Exception as exc:
                 logger.debug("answerCallbackQuery failed: %s", type(exc).__name__)
+        try:
+            update = self._share(update)
+        except Exception as exc:  # unknown members: never run it under a member's own chat (a second conversation)
+            logger.error("reading the members failed on update %d: %s", update.update_id, type(exc).__name__)
+            self._send(update.chat_id, [OutgoingMessage(ERROR_REPLY)], direct=True)
+            return
         try:
             if (
                 self._router.is_mutating(update)
@@ -184,7 +226,56 @@ class BotPoller:
             messages = [OutgoingMessage(ERROR_REPLY)]
         self._send(update.chat_id, messages)
 
-    def _send(self, chat_id: int, messages: Sequence[OutgoingMessage]) -> None:
+    # --- several members ------------------------------------------------------------------------
+
+    def _share(self, update: Update) -> Update:
+        """Store a changed member name, show the update to the other members, then key it to the owner's chat.
+
+        Only reading the members may raise; the name and the echo are courtesies whose failures are logged."""
+        members = self._state.list_members()
+        sender = next((m for m in members if m.user_id == update.user_id), None)
+        if sender is None:
+            return update
+        if update.sender_name and update.sender_name != sender.name:
+            try:
+                self._state.set_member_name(sender.user_id, update.sender_name)
+            except Exception as exc:
+                logger.warning("storing a member name failed: %s", type(exc).__name__)
+        others = [m for m in members if m.user_id != sender.user_id]
+        if not others:
+            return update
+        try:
+            self._echo(update, others)
+        except Exception as exc:
+            logger.warning("showing update %d to the other members failed: %s", update.update_id, type(exc).__name__)
+        owner = members[0]
+        if update.chat_id == owner.chat_id:
+            return update
+        message_id = None
+        if update.kind == "callback":
+            resolve = getattr(self._client, "resolve", None)
+            message_id = resolve(update.chat_id, update.message_id) if resolve is not None else None
+        return replace(update, chat_id=owner.chat_id, message_id=message_id)
+
+    def _echo(self, update: Update, others: Sequence[Member]) -> None:
+        name = f"<b>{esc(update.sender_name or UNNAMED_MEMBER)}</b>"
+        copy = False
+        if update.kind == "callback":
+            label = f"“{esc(update.button_label)}”" if update.button_label else "a button"
+            text = f"{name} pressed {label}"
+        elif update.document is not None:
+            text, copy = f"{name} sent this file:", True
+        elif not update.text:
+            text, copy = f"{name} sent this:", True
+        else:
+            text = f"{name} wrote:\n{esc(update.text)}"
+        for member in others:
+            self._send(member.chat_id, [OutgoingMessage(text)], direct=True)
+            if copy and update.message_id is not None and update.chat_id is not None:
+                self._direct.copy_message(member.chat_id, update.chat_id, update.message_id)
+
+    def _send(self, chat_id: int, messages: Sequence[OutgoingMessage], *, direct: bool = False) -> None:
+        client = self._direct if direct else self._client
         for message in messages:
             pieces = chunk_html(message.text)
             if not pieces:
@@ -193,6 +284,6 @@ class BotPoller:
             for index, piece in enumerate(pieces):
                 markup = message.reply_markup if index == last else None
                 if index == 0 and message.edit_message_id is not None:
-                    self._client.edit_message_text(chat_id, message.edit_message_id, piece, markup)
+                    client.edit_message_text(chat_id, message.edit_message_id, piece, markup)
                 else:
-                    self._client.send_message(chat_id, piece, markup)
+                    client.send_message(chat_id, piece, markup)

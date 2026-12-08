@@ -682,13 +682,14 @@ def test_errors_are_translated(router, store, monkeypatch):
 def test_mutating_set_matches_spec(router):
     assert MUTATING_COMMANDS == frozenset(
         {"/add_role", "/remove_role", "/add_market", "/exclude", "/threshold", "/pause", "/resume",
-         "/run_now", "/undo", "/restore", "/requeue", "/setup", "/test", "/ok", "/cancel", "/digest"}
+         "/run_now", "/undo", "/restore", "/requeue", "/setup", "/test", "/ok", "/cancel", "/digest",
+         "/invite", "/remove_member"}
     )
     for command in MUTATING_COMMANDS:
         assert router.is_mutating(parse_update(message_update(1, f"{command} x")))
         assert router.is_mutating(parse_update(message_update(1, f"{command.upper()}@bot x")))
     for command in ("/help", "/start", "/profile", "/roles", "/markets", "/exclusions", "/preview",
-                    "/dropped", "/history", "/stats"):
+                    "/dropped", "/history", "/stats", "/members"):
         assert not router.is_mutating(parse_update(message_update(1, command)))
     assert not router.is_mutating(parse_update(message_update(1, "plain text")))
     assert not router.is_mutating(parse_update(callback_update(1, "wz:1")))
@@ -832,3 +833,118 @@ def test_resume_note_says_a_report_follows():
     from src.bot.commands import TRIGGER_STARTED, trigger_note
 
     assert trigger_note(TRIGGER_STARTED) == "A cycle starts now. I will send a short report when it ends."
+
+
+# --- members: /invite, /members, /remove_member ------------------------------------------------------
+
+
+@pytest.fixture
+def members(tmp_path, db, store, control, telegram):
+    """A router wired like the daemon's: the owner 111 (``@son_42``) and the member 222 (``@mom_42``)."""
+    from src.bot.auth import Authorizer
+    from src.bot.state import BotStateStore
+
+    state = BotStateStore(db)
+    state.set_pairing(111, 111)
+    state.set_member_name(111, "@son_42")
+    state.add_member(222, 222, "@mom_42")
+    changes = []
+    authorizer = Authorizer(state, clock=lambda: 1_700_000_000.0)
+    ctx = BotContext(
+        db_path=db.db_path,
+        env_path=tmp_path / ".env",
+        settings=Settings(_env_file=None),
+        trigger_cycle=control.trigger,
+        is_cycle_running=control.is_running,
+        scraper=None,
+        issue_invite=authorizer.issue_invite,
+        on_member_change=lambda: changes.append(True),
+    )
+    router = CommandRouter(ctx, client=TelegramBotClient("<TOKEN>", transport=telegram.transport))
+    return router, state, changes
+
+
+def test_member_commands_are_in_the_menu():
+    names = [name for name, _ in COMMANDS]
+    assert names[-3:] == ["invite", "members", "remove_member"]
+
+
+def test_invite_issues_a_code_and_a_start_link(members, telegram):
+    from src.bot.auth import hash_code
+
+    router, state, _ = members
+    reply = send(router, "/invite")
+
+    code = re.search(r"<code>([0-9A-Z]{4}-[0-9A-Z]{4})</code>", reply).group(1)
+    assert hash_code(code) == state.get_pairing_code().code_hash
+    assert "valid for 15 minutes" in reply and "single use" in reply
+    assert f"https://t.me/fake_bot?start={code.replace('-', '')}" in reply
+    assert f"/start {code}" in reply
+    send(router, "/invite")
+    assert len(telegram.calls("getMe")) == 1  # the bot's name is asked once
+
+
+def test_invite_without_the_bot_name_still_gives_the_code(members, telegram):
+    router, state, _ = members
+    telegram.respond("getMe", 500, {"ok": False, "error_code": 500, "description": "down"})
+    reply = send(router, "/invite")
+    assert "t.me" not in reply and "/start " in reply and state.get_pairing_code() is not None
+
+
+def test_invite_refused_at_the_member_limit(members):
+    from src.bot.auth import MAX_MEMBERS
+
+    router, state, _ = members
+    for user in range(3, MAX_MEMBERS + 1):
+        state.add_member(user, user, None)
+    reply = send(router, "/invite")
+    assert reply == f"This bot already has {MAX_MEMBERS} members. Remove one with /remove_member first."
+    assert state.get_pairing_code() is None
+
+
+def test_invite_without_a_daemon_behind_the_router(router):
+    assert send(router, "/invite") == "Inviting is not available here; run jobspy-coach bot invite instead."
+
+
+def test_members_lists_everyone_with_escaped_names(members):
+    router, state, _ = members
+    state.add_member(333, 333, "<b>Ann</b>")
+    state.add_member(444, 444, None)
+    lines = send(router, "/members").split("\n")
+    assert lines[0] == "Members (4 of 5):"
+    assert lines[1] == "1. @son_42 (owner)"
+    assert re.fullmatch(r"2\. @mom_42 \(since \d{4}-\d{2}-\d{2}\)", lines[2])
+    assert lines[3].startswith("3. &lt;b&gt;Ann&lt;/b&gt; (since ")
+    assert lines[4].startswith("4. (no name) (since ")
+    assert lines[-1] == "Add someone with /invite; remove someone with /remove_member number."
+
+
+def test_members_alone(router, db):
+    from src.bot.state import BotStateStore
+
+    BotStateStore(db).set_pairing(111, 111)
+    assert send(router, "/members").split("\n")[1] == "1. (no name) (owner)"
+
+
+def test_remove_member(members, telegram):
+    router, state, changes = members
+    reply = send(router, "/remove_member 2")
+
+    assert reply == "Removed @mom_42. They no longer receive messages from this bot."
+    assert [m.user_id for m in state.list_members()] == [111]
+    assert [(c["chat_id"], c["text"]) for c in telegram.calls("sendMessage")] == [
+        (222, "You were removed from this bot by the other members.")
+    ]
+    assert changes == [True]
+
+
+def test_remove_member_refuses_the_owner_and_bad_numbers(members):
+    router, state, changes = members
+    assert send(router, "/remove_member 1") == (
+        "Member 1 is the owner: the shared conversation and the alerts belong to that chat. "
+        "To start over, run jobspy-coach bot unpair on the computer that runs the bot."
+    )
+    for args in ("", "x", "0", "3", "-1", "2 3"):
+        reply = send(router, f"/remove_member {args}".strip())
+        assert reply in ("Usage: /remove_member number (see /members)", "There is no member 3. See /members.")
+    assert len(state.list_members()) == 2 and changes == []

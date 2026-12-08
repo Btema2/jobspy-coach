@@ -244,6 +244,9 @@ class _Buffer:
     slot: Optional[str] = None
     ask_first: bool = True  # ``begin``: post the first question (False when started from a CV)
     cv: Optional[_Cv] = None  # ``begin`` / ``cv``: the CV whose extract call runs in this worker action
+    # The member who sent the text parts: members share the owner's chat id, and the debounce merges only
+    # one person's parts (None: unknown, e.g. in tests that build buffers directly).
+    sender: Optional[int] = None
 
     def due(self, now: float) -> bool:
         return self.immediate or now - self.last >= DEBOUNCE_SECONDS
@@ -319,7 +322,7 @@ class ConversationService:
         self._state_lock = threading.RLock()  # pending row + conversation state transitions (poller and worker)
         self._context_chats: set = set()
         self._buffers: List[_Buffer] = []
-        # chat id, time of the last part of a dropped paste, and whether the user was told about it
+        # chat id, time of the last part of a dropped paste, whether the user was told about it, and the sender
         self._swallow: Optional[List[Any]] = None
         self._held: Optional[_Held] = None
         self._retry: Optional[_Retry] = None
@@ -369,7 +372,7 @@ class ConversationService:
             if _is_pdf(update.document) and not _is_text_file(update.document):
                 return self._add_cv_upload(update)
             return self._add_upload(update)
-        return self._add_part(update.chat_id, update.text, self._clock())
+        return self._add_part(update.chat_id, update.text, self._clock(), sender=update.user_id)
 
     def start_setup(self, update: Update) -> List[OutgoingMessage]:
         """``/setup``: the interview when a language model is configured, else the wizard.
@@ -594,32 +597,35 @@ class ConversationService:
             return self._confirm(chat_id, pending.change_id, None)
         return self._cancel_proposal(chat_id, pending.change_id, None)
 
-    def _open_buffer(self, chat_id: int, now: float) -> Optional[_Buffer]:
-        """The newest text buffer of this chat that is still inside its debounce window."""
+    def _open_buffer(self, chat_id: int, now: float, sender: Optional[int] = None) -> Optional[_Buffer]:
+        """The newest text buffer of this chat and sender that is still inside its debounce window."""
         for buffer in reversed(self._buffers):
-            if buffer.chat_id == chat_id and not buffer.closed:
+            if buffer.chat_id == chat_id and buffer.sender == sender and not buffer.closed:
                 return buffer if now - buffer.last < DEBOUNCE_SECONDS else None
         return None
 
-    def _add_part(self, chat_id: int, text: str, now: float) -> List[OutgoingMessage]:
+    def _add_part(
+        self, chat_id: int, text: str, now: float, *, sender: Optional[int] = None
+    ) -> List[OutgoingMessage]:
         with self._cond:
             if self._swallow is not None:
-                swallow_chat, swallow_last, told = self._swallow
-                if swallow_chat == chat_id and now - swallow_last < DEBOUNCE_SECONDS:
+                swallow_chat, swallow_last, told, swallow_sender = self._swallow
+                if swallow_chat == chat_id and swallow_sender == sender and now - swallow_last < DEBOUNCE_SECONDS:
                     # The tail of a paste that was already refused: the user is told once, then it is silent.
-                    self._swallow = [chat_id, now, True]
+                    self._swallow = [chat_id, now, True, sender]
                     return [] if told else _reply(SWALLOWED_REPLY)
-                self._swallow = None
-            buffer = self._open_buffer(chat_id, now)
+                if swallow_sender == sender or now - swallow_last >= DEBOUNCE_SECONDS:
+                    self._swallow = None
+            buffer = self._open_buffer(chat_id, now, sender)
             if buffer is None:
                 if len(self._buffers) >= MAX_QUEUED_REQUESTS:
                     return _reply(BUSY_REPLY)
-                buffer = _Buffer(chat_id, [], 0, now)
+                buffer = _Buffer(chat_id, [], 0, now, sender=sender)
                 self._buffers.append(buffer)
             if len(buffer.parts) == MAX_PARTS or buffer.chars + len(text) > MAX_MERGED_CHARS:
                 # A truncated paste is worse than none: the whole merged request is dropped.
                 self._buffers.remove(buffer)
-                self._swallow = [chat_id, now, False]
+                self._swallow = [chat_id, now, False, sender]
                 return _reply(TOO_LONG_REPLY)
             buffer.parts.append(text)
             buffer.chars += len(text)

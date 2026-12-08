@@ -1,5 +1,6 @@
 import html
 import json
+import logging
 import re
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -647,3 +648,66 @@ def test_send_daily_digest_records_the_planned_message_count(monkeypatch):
     assert notifier.last_digest_total == planned
     assert notifier.send_daily_digest([], "15.10.2026") == 0
     assert notifier.last_digest_total == 0
+
+
+# --- several members: alerts and digests reach everyone ---------------------------------------------
+
+
+def _recording_client(fail_chats=()):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if payload["chat_id"] in fail_chats:
+            return httpx.Response(500, json={"ok": False, "error_code": 500, "description": "down"})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), seen
+
+
+def test_notifier_sends_to_the_owner_then_every_member():
+    client, seen = _recording_client()
+    notifier = TelegramNotifier(token="fake-token", chat_id="100", client=client)
+    notifier.extra_chat_ids = ["200", "100", "", "300", "200"]  # duplicates, the owner and blanks are skipped
+
+    assert notifier.send_message("<b>hi</b>", reply_markup={"inline_keyboard": []}) is True
+
+    assert [p["chat_id"] for p in seen] == ["100", "200", "300"]
+    assert all(p["text"] == "<b>hi</b>" and p["reply_markup"] == {"inline_keyboard": []} for p in seen)
+
+
+def test_notifier_counts_a_message_as_sent_when_anyone_got_it(caplog):
+    client, seen = _recording_client(fail_chats={"100"})
+    notifier = TelegramNotifier(token="fake-token", chat_id="100", client=client)
+    notifier.extra_chat_ids = ["200"]
+    with caplog.at_level(logging.WARNING):
+        assert notifier.send_message("x") is True
+    assert "200" not in caplog.text and "100" not in caplog.text  # chat ids are not logged
+
+    client, _ = _recording_client(fail_chats={"100", "200"})
+    notifier = TelegramNotifier(token="fake-token", chat_id="100", client=client)
+    notifier.extra_chat_ids = ["200"]
+    assert notifier.send_message("x") is False
+
+
+def test_notifier_without_extras_is_unchanged():
+    client, seen = _recording_client()
+    notifier = TelegramNotifier(token="fake-token", chat_id="100", client=client)
+    assert notifier.extra_chat_ids == []
+    assert notifier.send_message("x") is True
+    assert [p["chat_id"] for p in seen] == ["100"]
+
+
+def test_digest_reaches_every_member(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    client, seen = _recording_client()
+    notifier = TelegramNotifier(token="fake-token", chat_id="100", client=client)
+    notifier.extra_chat_ids = ["200"]
+    job = JobPosting(
+        dedup_hash="h", site="indeed", job_url="https://example.com/1", title="Role", company="Co",
+        location="Remote", description="d", eval_score=7.0, eval_summary_uk="s",
+    )
+
+    assert notifier.send_daily_digest([job], "15.10.2026") == 1
+    assert [p["chat_id"] for p in seen] == ["100", "200"]

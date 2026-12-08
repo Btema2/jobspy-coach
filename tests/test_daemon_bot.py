@@ -407,6 +407,75 @@ def test_on_paired_updates_notifier_chat_id(tmp_path):
     assert notifier.chat_id == "12345"
 
 
+# --- several members ------------------------------------------------------------------------------
+
+
+def _with_member(db) -> BotStateStore:
+    state = BotStateStore(db)
+    state.set_pairing(111, 111)
+    state.add_member(222, 222, "@mom_42")
+    return state
+
+
+def test_construction_sends_alerts_to_every_member(tmp_path):
+    db = Database(tmp_path / "daemon.db")
+    db.init_db()
+    _with_member(db)
+    notifier = MagicMock()
+    daemon = _daemon(tmp_path, notifier=notifier)
+    assert notifier.extra_chat_ids == ["222"]
+    assert daemon._fanout is None  # no bot: only the notifier
+
+
+def test_start_bot_wires_the_fanout_invites_and_member_changes(tmp_path, telegram):
+    from src.bot.fanout import FanoutClient
+
+    notifier = MagicMock()
+    daemon = _daemon(tmp_path, notifier=notifier, TELEGRAM_BOT_TOKEN="<TOKEN>")
+    state = _with_member(daemon.db)
+    poller = daemon._start_bot()
+    try:
+        assert isinstance(poller._client, FanoutClient) and poller._client is daemon._fanout
+        assert poller._router.client is daemon._fanout
+        assert daemon._fanout.members() == (111, (222,))
+        ctx = poller._router._ctx
+        assert ctx.issue_invite == poller._authorizer.issue_invite
+        assert ctx.on_member_change == daemon._on_member_change
+
+        state.add_member(333, 333, None)
+        daemon._on_member_change()
+        assert daemon._fanout.members() == (111, (222, 333))
+        assert notifier.extra_chat_ids == ["222", "333"]
+
+        state.remove_member(222)
+        daemon._on_member_change()
+        assert daemon._fanout.members() == (111, (333,))
+        assert notifier.extra_chat_ids == ["333"]
+    finally:
+        _stop(daemon)
+
+
+def test_join_notes_repeat_the_shared_consent(tmp_path):
+    from src.bot.conversation_store import ConversationStore
+    from src.bot.privacy import CONSENT_VERSION, SHARED_CONSENT_NOTE
+
+    daemon = _daemon(tmp_path)
+    _with_member(daemon.db)
+    assert daemon._join_notes() == []
+    ConversationStore(daemon.db).record_consent(111, CONSENT_VERSION)
+    assert daemon._join_notes() == [SHARED_CONSENT_NOTE]
+    assert "Choose below" not in SHARED_CONSENT_NOTE
+
+
+def test_owner_pairing_refreshes_the_recipients(tmp_path):
+    notifier = MagicMock()
+    notifier.chat_id = ""
+    daemon = _daemon(tmp_path, notifier=notifier)
+    BotStateStore(daemon.db).set_pairing(12345, 12345)
+    daemon._on_paired(12345)
+    assert notifier.chat_id == "12345" and notifier.extra_chat_ids == []
+
+
 # --- the language-model layer (conversation worker, ChatLLM) -------------------------------------
 
 

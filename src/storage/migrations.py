@@ -200,12 +200,28 @@ def _migration_5_llm_layer(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_6_bot_members(conn: sqlite3.Connection) -> None:
+    # Further people who share the one profile and the one conversation; the owner (the first pairing) stays
+    # in ``bot_state.paired_*`` and gets a display name column.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_members (
+            user_id INTEGER PRIMARY KEY,
+            chat_id INTEGER NOT NULL UNIQUE,
+            name TEXT,
+            added_at TEXT NOT NULL)
+        """
+    )
+    ensure_column(conn, "bot_state", "paired_name", "TEXT")
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "foundations", _migration_1_foundations),
     (2, "profile_core", _migration_2_profile_core),
     (3, "rules_and_rubric", _migration_3_rules_and_rubric),
     (4, "bot_core", _migration_4_bot_core),
     (5, "llm_layer", _migration_5_llm_layer),
+    (6, "bot_members", _migration_6_bot_members),
 ]
 
 

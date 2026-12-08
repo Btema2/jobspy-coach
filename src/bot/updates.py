@@ -7,6 +7,9 @@ _COMMAND_RE = re.compile(r"/([A-Za-z0-9_]{1,32})(?:@[A-Za-z0-9_]{1,64})?(?=\s|$)
 # Logged on rejected updates, so only values from this closed set are ever kept.
 _FORWARD_KEYS = ("forward_origin", "forward_date", "forward_from", "forward_from_chat", "forward_sender_name")
 _CHAT_TYPES = {"private", "group", "supergroup", "channel", "sender"}
+_USERNAME_RE = re.compile(r"[A-Za-z0-9_]{4,32}")
+MAX_SENDER_NAME = 40
+MAX_BUTTON_LABEL = 64
 
 
 MAX_FILE_NAME = 255
@@ -37,6 +40,9 @@ class Update:
     message_id: Optional[int] = None  # the message a callback button sits on
     forwarded: bool = False  # a forwarded message is never a command
     document: Optional[DocumentRef] = None  # an uploaded file; ``text`` is then its caption and ``command`` None
+    # Shown to the other members (never logged): ``@username``, else the first and last name; may be empty.
+    sender_name: str = ""
+    button_label: str = ""  # the label of the pressed inline button, when the callback's message carries it
 
 
 @dataclass(frozen=True)
@@ -76,6 +82,28 @@ def _document(value: Any) -> Optional[DocumentRef]:
         file_size=size if size is not None and size >= 0 else None,
         mime_type=mime[:100] if isinstance(mime, str) else None,
     )
+
+
+def _words(text: str, limit: int) -> str:
+    return " ".join(text.split())[:limit].strip()
+
+
+def _sender_name(sender: Any) -> str:
+    sender = _dict(sender)
+    username = sender.get("username")
+    if isinstance(username, str) and _USERNAME_RE.fullmatch(username):
+        return "@" + username
+    name = " ".join(part for part in (_text(sender.get("first_name")), _text(sender.get("last_name"))) if part)
+    return _words(name, MAX_SENDER_NAME)
+
+
+def _button_label(markup: Any, data: str) -> str:
+    rows = _dict(markup).get("inline_keyboard")
+    for row in rows if isinstance(rows, list) else ():
+        for button in row if isinstance(row, list) else ():
+            if isinstance(button, dict) and button.get("callback_data") == data:
+                return _words(_text(button.get("text")), MAX_BUTTON_LABEL)
+    return ""
 
 
 def _split_command(text: str):
@@ -121,6 +149,7 @@ def _parse(raw: Any) -> Update:
             message_id=_int(message.get("message_id")),
             forwarded=forwarded,
             document=document,
+            sender_name=_sender_name(message.get("from")),
         )
 
     callback = raw.get("callback_query")
@@ -136,6 +165,8 @@ def _parse(raw: Any) -> Update:
             text=_text(callback.get("data")),
             callback_id=callback["id"],
             message_id=_int(button_message.get("message_id")),
+            sender_name=_sender_name(callback.get("from")),
+            button_label=_button_label(button_message.get("reply_markup"), _text(callback.get("data"))),
         )
 
     return Update(update_id=update_id, kind="other")

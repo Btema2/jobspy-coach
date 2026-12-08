@@ -318,6 +318,29 @@ def test_parts_within_3s_merge_into_one_request(svc, clock, translator):
     assert [c["parts"] for c in translator.calls] == [["A", "B", "C"], ["D"]]
 
 
+def test_parts_of_two_members_in_the_shared_chat_stay_separate(svc, clock, translator):
+    """Several members share the owner's chat id: their parts within 3 s are two requests, not one."""
+    clock.value = NOW
+    assert say(svc, "mine 1") == []
+    clock.value = NOW + 1
+    assert say(svc, "hers", user_id=222) == []
+    clock.value = NOW + 2
+    assert say(svc, "mine 2") == []
+    assert svc.process_next(NOW + 5) is True
+    assert svc.process_next(NOW + 5) is True
+    assert sorted(c["parts"] for c in translator.calls) == [["hers"], ["mine 1", "mine 2"]]
+
+
+def test_a_dropped_paste_does_not_swallow_another_members_text(svc, clock, translator):
+    for index, offset in enumerate((0, 0.5, 1.0, 1.5)):
+        clock.value = NOW + offset
+        say(svc, f"part {index}")
+    clock.value = NOW + 2.0
+    assert say(svc, "my own request", user_id=222) == []
+    assert svc.process_next(NOW + 6) is True
+    assert [c["parts"] for c in translator.calls] == [["my own request"]]
+
+
 def test_fourth_part_or_over_limit_drops_whole_paste(svc, clock, translator):
     for index, offset in enumerate((0, 0.5, 1.0)):
         clock.value = NOW + offset

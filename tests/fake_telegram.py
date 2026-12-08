@@ -18,6 +18,7 @@ class FakeTelegram:
         self._unfiltered: set = set()
         self._overrides: Dict[str, List[Tuple[int, Any]]] = {}
         self._next_message_id = 100
+        self.sent_ids: List[int] = []  # the id answered to each ``sendMessage`` (not overridden), in order
         self._files: Dict[str, Tuple[str, bytes]] = {}  # file_id -> (file_path, content)
         self.transport = httpx.MockTransport(self._handle)
 
@@ -80,6 +81,7 @@ class FakeTelegram:
             return httpx.Response(200, json={"ok": True, "result": self._updates_for(body.get("offset"))})
         if method == "sendMessage":
             self._next_message_id += 1
+            self.sent_ids.append(self._next_message_id)
             return httpx.Response(200, json={"ok": True, "result": {"message_id": self._next_message_id}})
         if method == "getFile":
             entry = self._files.get(body.get("file_id"))
@@ -89,6 +91,9 @@ class FakeTelegram:
                 )
             result = {"file_id": body["file_id"], "file_path": entry[0], "file_size": len(entry[1])}
             return httpx.Response(200, json={"ok": True, "result": result})
+        if method == "copyMessage":
+            self._next_message_id += 1
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": self._next_message_id}})
         if method == "getMe":
             return httpx.Response(200, json={"ok": True, "result": {"id": 1, "is_bot": True, "username": "fake_bot"}})
         return httpx.Response(200, json={"ok": True, "result": True})
@@ -102,13 +107,17 @@ def message_update(
     chat_id: int = 111,
     chat_type: str = "private",
     date: Optional[int] = None,
+    username: Optional[str] = None,
 ) -> dict:
+    sender: Dict[str, Any] = {"id": user_id, "is_bot": False, "first_name": "<NAME>"}
+    if username is not None:
+        sender["username"] = username
     return {
         "update_id": update_id,
         "message": {
             "message_id": update_id,
             "date": int(time.time()) if date is None else date,
-            "from": {"id": user_id, "is_bot": False, "first_name": "<NAME>"},
+            "from": sender,
             "chat": {"id": chat_id, "type": chat_type},
             "text": text,
         },
@@ -123,18 +132,26 @@ def callback_update(
     chat_id: int = 111,
     chat_type: str = "private",
     message_id: int = 5,
+    username: Optional[str] = None,
+    reply_markup: Optional[dict] = None,
 ) -> dict:
+    sender: Dict[str, Any] = {"id": user_id, "is_bot": False, "first_name": "<NAME>"}
+    if username is not None:
+        sender["username"] = username
+    button_message: Dict[str, Any] = {
+        "message_id": message_id,
+        "date": int(time.time()),
+        "chat": {"id": chat_id, "type": chat_type},
+    }
+    if reply_markup is not None:
+        button_message["reply_markup"] = reply_markup
     return {
         "update_id": update_id,
         "callback_query": {
             "id": f"cb{update_id}",
-            "from": {"id": user_id, "is_bot": False, "first_name": "<NAME>"},
+            "from": sender,
             "data": data,
-            "message": {
-                "message_id": message_id,
-                "date": int(time.time()),
-                "chat": {"id": chat_id, "type": chat_type},
-            },
+            "message": button_message,
         },
     }
 
