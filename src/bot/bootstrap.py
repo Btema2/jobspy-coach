@@ -249,6 +249,7 @@ def _pairing_step(
     """Returns True when a pairing code was issued."""
     if state.get_pairing() is not None:
         out("Already paired.")
+        out("To add another person, send /invite in the bot or run jobspy-coach bot invite.")
         return False
     chat_id = read_env_value(env_path, "TELEGRAM_CHAT_ID") or settings.telegram_chat_id
     if adopt_chat_id(state, chat_id):

@@ -273,6 +273,7 @@ def test_init_reports_already_paired(env):
     assert env.run(ScriptedPrompter(secrets=["", ""], confirms=[True])) == 0
 
     assert "Already paired." in env.output
+    assert "/invite" in env.output and "jobspy-coach bot invite" in env.output
     assert env.state.get_pairing() == Pairing(5, 5)
     assert env.state.get_pairing_code() is None
 

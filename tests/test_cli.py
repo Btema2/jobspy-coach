@@ -445,3 +445,75 @@ def test_stored_output_language_lookup_is_read_only(tmp_path, monkeypatch):
 
     assert _stored_output_language(_Settings()) is None
     assert not missing.exists()
+
+
+# --- several members -----------------------------------------------------------------------------
+
+
+def _paired_db(path):
+    from src.bot.state import BotStateStore
+    from src.storage.db import Database
+
+    db = Database(path)
+    db.init_db()
+    state = BotStateStore(db)
+    state.set_pairing(5, 5)
+    return state
+
+
+def test_bot_invite_prints_a_code(isolate_cli_test_db):
+    import re
+
+    from src.bot.auth import hash_code
+
+    state = _paired_db(isolate_cli_test_db)
+
+    result = runner.invoke(app, ["bot", "invite"])
+
+    assert result.exit_code == 0, result.output
+    match = re.search(r"/start ([0-9A-Z]{4}-[0-9A-Z]{4})", result.output)
+    assert match and state.get_pairing_code().code_hash == hash_code(match.group(1))
+    assert "15 minutes" in result.output and "restart the daemon" in result.output
+
+
+def test_bot_invite_needs_a_pairing_and_room(isolate_cli_test_db):
+    from src.bot.auth import MAX_MEMBERS
+    from src.bot.state import BotStateStore
+    from src.storage.db import Database
+
+    db = Database(isolate_cli_test_db)
+    db.init_db()
+    result = runner.invoke(app, ["bot", "invite"])
+    assert result.exit_code == 1 and "jobspy-coach init" in result.output
+
+    state = _paired_db(isolate_cli_test_db)
+    for user in range(6, 5 + MAX_MEMBERS):
+        state.add_member(user, user, None)
+    result = runner.invoke(app, ["bot", "invite"])
+    assert result.exit_code == 1 and f"{MAX_MEMBERS} members" in result.output
+    assert BotStateStore(db).get_pairing_code() is None
+
+
+def test_bot_members_lists_everyone(isolate_cli_test_db):
+    result = runner.invoke(app, ["bot", "members"])
+    assert result.exit_code == 0 and "No one is paired" in result.output
+
+    state = _paired_db(isolate_cli_test_db)
+    state.set_member_name(5, "@son_42")
+    state.add_member(6, 6, "[b]mom[/b]")
+    result = runner.invoke(app, ["bot", "members"])
+    assert result.exit_code == 0, result.output
+    lines = result.output.strip().splitlines()
+    assert lines[0] == "1. @son_42 (owner)"
+    assert lines[1].startswith("2. [b]mom[/b] (since ")  # printed literally, no Rich markup
+
+
+def test_bot_unpair_removes_every_member(isolate_cli_test_db, tmp_path):
+    state = _paired_db(isolate_cli_test_db)
+    state.add_member(6, 6, "@mom_42")
+
+    result = runner.invoke(app, ["bot", "unpair"])
+
+    assert result.exit_code == 0, result.output
+    assert state.list_members() == []
+    assert "Every member was removed." in result.output
