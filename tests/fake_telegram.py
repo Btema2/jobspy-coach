@@ -18,6 +18,7 @@ class FakeTelegram:
         self._unfiltered: set = set()
         self._overrides: Dict[str, List[Tuple[int, Any]]] = {}
         self._next_message_id = 100
+        self.sent_ids: List[int] = []  # the id answered to each ``sendMessage`` (not overridden), in order
         self._files: Dict[str, Tuple[str, bytes]] = {}  # file_id -> (file_path, content)
         self.transport = httpx.MockTransport(self._handle)
 
@@ -80,6 +81,7 @@ class FakeTelegram:
             return httpx.Response(200, json={"ok": True, "result": self._updates_for(body.get("offset"))})
         if method == "sendMessage":
             self._next_message_id += 1
+            self.sent_ids.append(self._next_message_id)
             return httpx.Response(200, json={"ok": True, "result": {"message_id": self._next_message_id}})
         if method == "getFile":
             entry = self._files.get(body.get("file_id"))

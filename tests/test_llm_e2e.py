@@ -20,6 +20,7 @@ from src.bot.auth import Authorizer
 from src.bot.chat_llm import ChatFailure, ChatLLM, describe_failure
 from src.bot.client import TelegramBotClient
 from src.bot.commands import COMMANDS, TRIGGER_STARTED, BotContext, CommandRouter
+from src.bot.fanout import FanoutClient
 from src.bot.poller import BotPoller
 from src.bot.privacy import CONSENT_VERSION
 from src.bot.render import utf16_len
@@ -34,6 +35,7 @@ from tests.fake_telegram import FakeTelegram, callback_update, message_update
 
 TOKEN = "123456:E2E-TOKEN-PLACEHOLDER"
 USER = 111
+MEMBER = 222
 EMAIL = "first.last@example.org"
 ROLE = "<ROLE>"
 SYN = "<SYN>"
@@ -75,7 +77,9 @@ def buttons(call: dict) -> List[str]:
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, nim: ScriptedLLM, openrouter: ScriptedLLM, *, consent: bool) -> None:
+    def __init__(
+        self, tmp_path: Path, nim: ScriptedLLM, openrouter: ScriptedLLM, *, consent: bool, member: bool = False
+    ) -> None:
         self.stop = threading.Event()
         self.telegram = PacedTelegram()
         self.db_path = tmp_path / "e2e.db"
@@ -84,6 +88,9 @@ class Harness:
         self.store = ProfileStore(db)
         create_starter_profile(self.store, wow_threshold=8.5, digest_threshold=6.5, output_language="en")
         BotStateStore(db).set_pairing(USER, USER)
+        if member:  # a second person shares the profile and the conversation (keyed by the owner's chat)
+            BotStateStore(db).set_member_name(USER, "@son_42")
+            BotStateStore(db).add_member(MEMBER, MEMBER, "@mom_42")
         if consent:
             ConversationStore(db).record_consent(USER, CONSENT_VERSION)
         self.triggers = 0
@@ -99,6 +106,9 @@ class Harness:
             chat_llm=ChatLLM(lambda: providers, stop_event=self.stop),
         )
         client = TelegramBotClient(TOKEN, transport=self.telegram.transport, stop_event=self.stop)
+        if member:
+            client = FanoutClient(client)
+            client.set_members(USER, [MEMBER])
         self.router = CommandRouter(ctx, client=client)
         state = BotStateStore(Database(self.db_path))
         self.poller = BotPoller(
@@ -703,3 +713,55 @@ def test_e2e_cv_preview_consent_extract_and_injection(tmp_path, caplog, quiet_ht
     log_text = "\n".join(record.getMessage() for record in caplog.records)
     for secret in ("onboarding material", "Private-Person", "file_7", "<CAP-MARK>", "Ignore previous", "<FACT-"):
         assert secret not in log_text
+
+
+def test_two_members_share_one_conversation_end_to_end(tmp_path, quiet_httpx):
+    """Mom (a member) asks for a change; both chats see it all; her Confirm applies it once, the son's tap is stale."""
+    nim = ScriptedLLM(nim_reply(proposal_answer()))
+    h = Harness(tmp_path, nim, ScriptedLLM(), consent=True, member=True)
+    base_version = h.version()
+    h.start()
+    try:
+        h.telegram.fake.queue_updates(
+            [message_update(1, f"add {ROLE} with synonym {SYN}", user_id=MEMBER, chat_id=MEMBER, username="mom_42")]
+        )
+
+        def proposals():
+            return [c for c in h.telegram.sent() if any(b.startswith("pc:") for b in buttons(c))]
+
+        assert wait_for(lambda: len(proposals()) == 2)
+        assert {c["chat_id"] for c in proposals()} == {USER, MEMBER}  # the proposal reaches both chats
+        sent = [(c["chat_id"], c["text"]) for c in h.telegram.sent()]
+        assert sent[0] == (USER, f"<b>@mom_42</b> wrote:\nadd {ROLE.replace('<', '&lt;').replace('>', '&gt;')} "
+                                 f"with synonym {SYN.replace('<', '&lt;').replace('>', '&gt;')}")
+        assert (USER, conv.WORKING_REPLY) in sent and (MEMBER, conv.WORKING_REPLY) in sent
+        assert len(nim.requests) == 1  # one model call for both chats
+
+        # mom confirms on her own copy of the proposal
+        calls = h.telegram.sent()
+        ids = h.telegram.fake.sent_ids
+        assert len(ids) == len(calls)
+        with_buttons = [(c["chat_id"], i) for c, i in zip(calls, ids) if any(b.startswith("pc:") for b in buttons(c))]
+        mine = next(i for chat, i in with_buttons if chat == MEMBER)
+        owner_id = next(i for chat, i in with_buttons if chat == USER)
+        accept = next(b for b in buttons(proposals()[0]) if b.endswith(":a"))
+        h.telegram.fake.queue_updates(
+            [callback_update(2, accept, user_id=MEMBER, chat_id=MEMBER, message_id=mine, username="mom_42",
+                             reply_markup=proposals()[1]["reply_markup"])]
+        )
+        assert wait_for(lambda: h.version() == base_version + 1)
+        def cleared():
+            return {(c["chat_id"], c["message_id"]) for c in h.telegram.fake.calls("editMessageReplyMarkup")}
+
+        assert wait_for(lambda: {(USER, owner_id), (MEMBER, mine)} <= cleared())  # buttons gone in both chats
+        assert (USER, "<b>@mom_42</b> pressed “Confirm”") in [(c["chat_id"], c["text"]) for c in h.telegram.sent()]
+
+        # the son taps his (now stale) copy: nothing more is applied, both chats are told
+        before = len(h.telegram.sent())
+        h.telegram.fake.queue_updates([callback_update(3, accept, user_id=USER, chat_id=USER, message_id=owner_id, username="son_42")])
+        assert wait_for(lambda: sum(1 for t in h.telegram.texts()[before:] if t == conv.NO_LONGER_ACTIVE_REPLY) == 2)
+        assert h.version() == base_version + 1
+        later = [(c["chat_id"], c["text"]) for c in h.telegram.sent()[before:]]
+        assert (MEMBER, "<b>@son_42</b> pressed a button") in later
+    finally:
+        h.finish()
