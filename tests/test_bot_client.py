@@ -336,3 +336,32 @@ def test_edit_message_reply_markup_payloads():
     ]
     fake.respond("editMessageReplyMarkup", 400, _error(400, "message is not modified"))
     assert client.edit_message_reply_markup(5, 9) is False
+
+
+def test_copy_message_posts_ids_and_returns_the_new_message_id():
+    fake = FakeTelegram()
+
+    message_id = _client(fake).copy_message(9, 5, 77)
+
+    assert isinstance(message_id, int)
+    assert fake.calls("copyMessage") == [{"chat_id": 9, "from_chat_id": 5, "message_id": 77}]
+
+
+def test_copy_message_never_raises_and_never_leaks_the_token(caplog):
+    fake = FakeTelegram()
+    fake.respond("copyMessage", 400, _error(400, f"Bad Request: {TOKEN} message to copy not found"))
+
+    with caplog.at_level(logging.DEBUG, logger="src.bot.client"):
+        assert _client(fake).copy_message(9, 5, 77) is None
+
+    # httpx's own INFO line is silenced in production by ``configure_logging``; the client adds nothing
+    assert all(TOKEN not in r.getMessage() for r in caplog.records if r.name.startswith("src."))
+    assert any(r.name == "src.bot.client" for r in caplog.records)
+
+
+def test_copy_message_returns_none_on_network_error():
+    def boom(request):
+        raise httpx.ConnectError("down")
+
+    client = TelegramBotClient(TOKEN, transport=httpx.MockTransport(boom))
+    assert client.copy_message(9, 5, 77) is None

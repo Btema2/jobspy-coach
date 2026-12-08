@@ -5,7 +5,7 @@ from src.bot.auth import AuthDecision, Authorizer
 from src.bot.state import BotStateStore
 from src.bot.updates import DocumentRef, parse_update
 from src.storage.db import Database
-from tests.fake_telegram import document_update, message_update
+from tests.fake_telegram import callback_update, document_update, message_update
 
 
 def test_document_message_carries_ref_and_caption_as_text():
@@ -67,3 +67,58 @@ def test_document_passes_authorizer_like_any_update(auth):
     forwarded = document_update(1, "f", "a.txt")
     forwarded["message"]["forward_origin"] = {"type": "user"}
     assert auth.decide(parse_update(forwarded)) is AuthDecision.REJECT
+
+
+# --- sender name and pressed button label (shown to the other members) ----------------------------
+
+
+def test_sender_name_prefers_the_username():
+    update = parse_update(message_update(1, "hi", username="Some_User1"))
+    assert update.sender_name == "@Some_User1"
+
+
+def test_sender_name_falls_back_to_first_and_last_name():
+    raw = message_update(1, "hi")
+    raw["message"]["from"].update({"first_name": "  Ann\nMarie ", "last_name": "Doe"})
+    assert parse_update(raw).sender_name == "Ann Marie Doe"
+
+
+@pytest.mark.parametrize("username", ["", "a b", "x" * 40, 5, None])
+def test_invalid_username_is_not_used(username):
+    raw = message_update(1, "hi")
+    raw["message"]["from"]["username"] = username
+    assert parse_update(raw).sender_name == "<NAME>"
+
+
+def test_sender_name_is_bounded_and_may_be_empty():
+    raw = message_update(1, "hi")
+    raw["message"]["from"]["first_name"] = "N" * 300
+    assert parse_update(raw).sender_name == "N" * 40
+    raw["message"]["from"] = {"id": 111}
+    assert parse_update(raw).sender_name == ""
+
+
+def test_callback_carries_sender_name_and_the_pressed_button_label():
+    markup = {"inline_keyboard": [
+        [{"text": "Yes, continue", "callback_data": "cs:ab:yes"}, {"text": "No", "callback_data": "cs:ab:no"}],
+        [{"text": "Open", "url": "https://example.invalid"}],
+    ]}
+    update = parse_update(callback_update(2, "cs:ab:no", username="mom_42", reply_markup=markup))
+    assert update.sender_name == "@mom_42"
+    assert update.button_label == "No"
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [None, "x", {"inline_keyboard": "x"}, {"inline_keyboard": [["x"], [{"text": 5, "callback_data": "d"}]]}],
+)
+def test_button_label_missing_or_malformed_is_empty(markup):
+    raw = callback_update(2, "d")
+    if markup is not None:
+        raw["callback_query"]["message"]["reply_markup"] = markup
+    assert parse_update(raw).button_label == ""
+
+
+def test_button_label_is_bounded():
+    markup = {"inline_keyboard": [[{"text": "L" * 200, "callback_data": "d"}]]}
+    assert parse_update(callback_update(2, "d", reply_markup=markup)).button_label == "L" * 64

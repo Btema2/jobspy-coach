@@ -174,6 +174,17 @@ class TelegramBotClient:
             message_id = result.get("message_id") if isinstance(result, dict) else None
             return message_id if isinstance(message_id, int) else None
 
+    def copy_message(self, chat_id: int, from_chat_id: int, message_id: int) -> Optional[int]:
+        """Copy a message (e.g. an uploaded file) into another chat; never raises. The new message id or None."""
+        payload = {"chat_id": chat_id, "from_chat_id": from_chat_id, "message_id": message_id}
+        try:
+            result = self.call("copyMessage", payload)
+        except TelegramApiError as exc:
+            self._log_failure(exc)
+            return None
+        new_id = result.get("message_id") if isinstance(result, dict) else None
+        return new_id if isinstance(new_id, int) and not isinstance(new_id, bool) else None
+
     def _call_bool(self, method: str, payload: Dict[str, Any]) -> bool:
         try:
             self.call(method, payload)
