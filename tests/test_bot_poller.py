@@ -6,13 +6,14 @@ import time
 import httpx
 import pytest
 
-from src.bot.auth import Authorizer, format_code, issue_pairing_code
+from src.bot.auth import Authorizer, format_code, issue_pairing_code, member_joined_reply
 from src.bot.client import TelegramBotClient
+from src.bot.fanout import FanoutClient
 from src.bot.poller import BotPoller
 from src.bot.state import BotStateStore, Pairing
 from src.bot.updates import OutgoingMessage, Update
 from src.storage.db import Database
-from tests.fake_telegram import FakeTelegram, callback_update, message_update
+from tests.fake_telegram import FakeTelegram, callback_update, document_update, message_update
 
 NOW = 1_700_000_000.0
 
@@ -516,3 +517,158 @@ def test_generic_failures_warn_once_per_outage(telegram, state, tmp_path, caplog
 
     failures = [r for r in caplog.records if "bot polling failed" in r.getMessage()]
     assert [r.levelno for r in failures] == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.DEBUG]
+
+
+# --- several members: echo, the shared chat, joining ----------------------------------------------------
+
+OWNER, MEMBER = 111, 222
+
+
+def _make_shared(telegram, state, tmp_path, **kwargs):
+    """A poller over the fan-out client, like the daemon builds it; owner 111 and member 222 (``@mom``)."""
+    state.set_pairing(OWNER, OWNER)
+    state.set_member_name(OWNER, "@son_42")
+    state.add_member(MEMBER, MEMBER, "@mom")
+    fanout = FanoutClient(TelegramBotClient("<TOKEN>", transport=telegram.transport))
+    fanout.set_members(OWNER, [MEMBER])
+    changes = []
+    router = kwargs.pop("router", None) or RecordingRouter()
+    poller = BotPoller(
+        fanout,
+        state,
+        Authorizer(state, clock=lambda: NOW),
+        router,
+        stop_event=threading.Event(),
+        env_path=tmp_path / ".env",
+        on_paired=kwargs.pop("on_paired", lambda chat_id: None),
+        on_member_change=lambda: changes.append(True),
+        join_notes=kwargs.pop("join_notes", lambda: []),
+        clock=lambda: NOW,
+    )
+    return poller, router, fanout, changes
+
+
+def _sent(telegram):
+    return [(c["chat_id"], c["text"]) for c in telegram.calls("sendMessage")]
+
+
+def test_member_text_is_echoed_to_the_others_and_handled_in_the_shared_chat(telegram, state, tmp_path):
+    poller, router, _, _ = _make_shared(telegram, state, tmp_path)
+
+    poller.process(message_update(1, "add <b> & more", user_id=MEMBER, chat_id=MEMBER, username="mom_42"))
+
+    assert router.handled[0].chat_id == OWNER  # the conversation is keyed by the owner's chat
+    assert router.handled[0].user_id == MEMBER and router.handled[0].text == "add <b> & more"
+    assert _sent(telegram) == [
+        (OWNER, "<b>@mom_42</b> wrote:\nadd &lt;b&gt; &amp; more"),  # only the others get the echo
+        (OWNER, "ok add <b> & more"),  # the reply reaches everyone
+        (MEMBER, "ok add <b> & more"),
+    ]
+
+
+def test_owner_commands_are_echoed_to_the_members(telegram, state, tmp_path):
+    poller, router, _, _ = _make_shared(telegram, state, tmp_path)
+
+    poller.process(message_update(1, "/profile", username="son_42"))
+
+    assert router.handled[0].chat_id == OWNER
+    assert _sent(telegram) == [
+        (MEMBER, "<b>@son_42</b> wrote:\n/profile"),
+        (OWNER, "ok /profile"),
+        (MEMBER, "ok /profile"),
+    ]
+
+
+def test_member_button_press_is_echoed_and_mapped_to_the_shared_message(telegram, state, tmp_path):
+    poller, router, fanout, _ = _make_shared(telegram, state, tmp_path)
+    markup = {"inline_keyboard": [[{"text": "Confirm", "callback_data": "pc:ab:1:a"}]]}
+    logical = fanout.send_message(OWNER, "proposal", markup)
+    copy_id = telegram._next_message_id  # the member's copy was sent right after the owner's message
+    telegram.requests.clear()
+
+    poller.process(callback_update(
+        7, "pc:ab:1:a", user_id=MEMBER, chat_id=MEMBER, message_id=copy_id, username="mom_42", reply_markup=markup
+    ))
+
+    handled = router.handled[0]
+    assert (handled.chat_id, handled.message_id, handled.text) == (OWNER, logical, "pc:ab:1:a")
+    assert _sent(telegram)[0] == (OWNER, "<b>@mom_42</b> pressed “Confirm”")
+    assert [c["callback_query_id"] for c in telegram.calls("answerCallbackQuery")] == ["cb7"]
+
+
+def test_member_button_press_on_an_unknown_copy_has_no_message_id(telegram, state, tmp_path):
+    poller, router, _, _ = _make_shared(telegram, state, tmp_path)
+
+    poller.process(callback_update(7, "x", user_id=MEMBER, chat_id=MEMBER, message_id=4242))
+
+    assert router.handled[0].chat_id == OWNER and router.handled[0].message_id is None
+    assert _sent(telegram)[0] == (OWNER, "<b>&lt;NAME&gt;</b> pressed a button")
+
+
+def test_member_upload_is_copied_to_the_others(telegram, state, tmp_path):
+    poller, router, _, _ = _make_shared(telegram, state, tmp_path)
+
+    poller.process(document_update(9, "f1", "cv.pdf", user_id=MEMBER, chat_id=MEMBER))
+
+    assert _sent(telegram)[0] == (OWNER, "<b>&lt;NAME&gt;</b> sent this file:")
+    assert telegram.calls("copyMessage") == [{"chat_id": OWNER, "from_chat_id": MEMBER, "message_id": 9}]
+    assert router.handled[0].chat_id == OWNER and router.handled[0].document is not None
+
+
+def test_a_single_member_gets_no_echo(telegram, state, tmp_path):
+    _paired(state)
+    poller, router = _make(telegram, state, tmp_path)
+
+    poller.process(message_update(1, "/profile"))
+
+    assert _texts(telegram) == ["ok /profile"]
+
+
+def test_echo_never_logs_text_or_names(telegram, state, tmp_path, caplog):
+    poller, _, _, _ = _make_shared(telegram, state, tmp_path)
+    with caplog.at_level(logging.DEBUG):
+        poller.process(message_update(1, "<SECRET-TEXT>", user_id=MEMBER, chat_id=MEMBER, username="secret_mom"))
+    assert "<SECRET-TEXT>" not in caplog.text and "secret_mom" not in caplog.text
+
+
+def test_changed_member_names_are_stored(telegram, state, tmp_path):
+    poller, _, _, _ = _make_shared(telegram, state, tmp_path)
+
+    poller.process(message_update(1, "hi", user_id=MEMBER, chat_id=MEMBER, username="mom_new1"))
+    poller.process(message_update(2, "hi", username="son_42"))  # unchanged: nothing is written
+
+    assert [m.name for m in state.list_members()] == ["@son_42", "@mom_new1"]
+
+
+def test_a_member_joins_with_an_invite_code(telegram, state, tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("TELEGRAM_CHAT_ID=111\n")
+    paired = []
+    poller, router, _, changes = _make_shared(
+        telegram, state, tmp_path, on_paired=paired.append, join_notes=lambda: ["<b>Consent</b> note"]
+    )
+    code = poller._authorizer.issue_invite()
+
+    poller.process(message_update(5, f"/start {format_code(code)}", user_id=333, chat_id=333, username="aunt_42"))
+
+    assert [m.user_id for m in state.list_members()] == [OWNER, MEMBER, 333]
+    assert env.read_text() == "TELEGRAM_CHAT_ID=111\n"  # the owner's chat stays the alert chat
+    assert paired == [] and changes == [True]  # no reset of the shared conversation
+    assert router.handled == []
+    joined = "<b>@aunt_42</b> joined. They see everything the bot sends here and can change the profile."
+    assert _sent(telegram) == [
+        (333, member_joined_reply(2)),
+        (333, "<b>Consent</b> note"),
+        (OWNER, joined),
+        (MEMBER, joined),
+    ]
+
+
+def test_a_wrong_invite_code_is_answered_to_the_sender_only(telegram, state, tmp_path):
+    poller, _, _, changes = _make_shared(telegram, state, tmp_path)
+    poller._authorizer.issue_invite()
+
+    poller.process(message_update(5, "/start AAAA-AAAA", user_id=333, chat_id=333))
+
+    assert _sent(telegram) == [(333, "Pairing code not accepted.")]
+    assert changes == []
