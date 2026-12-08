@@ -14,6 +14,7 @@ JobSpy Coach scouts coaching vacancies across major job boards (LinkedIn, Indeed
 - [Prerequisites](#prerequisites)
 - [Installation & Setup](#installation--setup)
 - [Telegram Bot](#telegram-bot)
+  - [Sharing the bot with someone](#sharing-the-bot-with-someone)
   - [Talking to the bot](#talking-to-the-bot)
   - [Setup interview and CV](#setup-interview-and-cv)
 - [Configuration Reference](#configuration-reference)
@@ -218,9 +219,9 @@ The daemon contains a private Telegram bot that reads and changes your stored pr
 ### Pairing and security
 
 - **Setup**: `jobspy-coach init` asks for the token, then pairs. If `TELEGRAM_CHAT_ID` is already set in `.env` (an existing install), that chat is adopted as the paired one, because the local `.env` is the trust anchor; the poller also adopts it on its first start, so an existing install gets the bot without re-running `init`. Otherwise `init` prints a one-time 8-character code. Open your bot in a **private chat** and send `/start <code>`; the bot stores your user id and chat id, writes `TELEGRAM_CHAT_ID` into `.env` (the alerts use the same value) and replies `Paired`.
-- The code is single-use and valid for 15 minutes. After 5 wrong codes pairing is locked until the daemon restarts (a warning is logged); a new code from `jobspy-coach init` only works **after you restart the daemon**. With `TELEGRAM_BOT_POLLING=false` `init` issues no code (nobody would receive `/start`). `init` on an already paired install says `Already paired` and issues no code (use `bot unpair` first to pair another account). The daemon must be running when you send `/start <code>`.
-- **Only the paired user is served.** Every update is checked, including button presses: it must come from the paired user id in the paired private chat. Strangers, groups and forwarded messages are dropped without a reply and logged without their content.
-- **Lost or changed account**: `jobspy-coach bot unpair` forgets the pairing and blanks `TELEGRAM_CHAT_ID` in `.env`; restart the daemon, then run `init` and send the new code. Alerts stop until you pair again.
+- The code is single-use and valid for 15 minutes. After 5 wrong codes pairing is locked until the daemon restarts (a warning is logged); a new code from `jobspy-coach init` only works **after you restart the daemon**. With `TELEGRAM_BOT_POLLING=false` `init` issues no code (nobody would receive `/start`). `init` on an already paired install says `Already paired` and issues no code (to add a second person see [Sharing the bot with someone](#sharing-the-bot-with-someone); use `bot unpair` first to replace the account). The daemon must be running when you send `/start <code>`.
+- **Only paired members are served.** Every update is checked, including button presses: it must come from a paired user id in that member's own private chat. Strangers, groups and forwarded messages are dropped without a reply and logged without their content.
+- **Lost or changed account**: `jobspy-coach bot unpair` forgets the pairing (and every other member) and blanks `TELEGRAM_CHAT_ID` in `.env`; restart the daemon, then run `init` and send the new code. Alerts stop until you pair again.
 - Commands are applied immediately through the same validated, versioned operations as `profile import`: each shows a one-line-per-change diff and bumps the profile version; `/undo` and `/restore` bring a previous version back. A command is executed at most once: the update offset is saved before it runs, so a restart cannot replay an `/undo`, and a mutating command older than 15 minutes is ignored (send it again). Free text goes through a language model and a confirmation step (see [Talking to the bot](#talking-to-the-bot)); without an LLM key, unknown text gets a hint to send `/help`.
 - Replies are English only (alert and digest texts follow the profile's `output_language`), are split below Telegram's limit, and escape every term you typed.
 
@@ -234,6 +235,7 @@ The daemon contains a private Telegram bot that reads and changes your stored pr
 | Confirm | `/ok` (apply the pending proposal), `/cancel` (discard it, and anything in flight) |
 | Safety | `/undo` (repeat to toggle), `/history`, `/restore <n>`, `/requeue [thresholds]` |
 | Insight | `/stats`, `/test <role> [linkedin]` |
+| Members | `/invite` (a one-time code for one more person), `/members`, `/remove_member <n>` |
 
 - Country names are resolved from a built-in table; an ambiguous name gets a reply asking which one. `/add_market` also accepts the regions `europe` and `worldwide` (LinkedIn and Google only; they have no country for Indeed or Glassdoor).
 - `/pause` stops scraping only (evaluation and digests continue). `/resume` is refused while the profile has no enabled query and otherwise starts a cycle at once. `/run_now` starts a cycle and answers that one is running if it is. `/requeue` is refused while a cycle or the digest runs.
@@ -241,6 +243,17 @@ The daemon contains a private Telegram bot that reads and changes your stored pr
 - **`/digest`** sends the jobs that are waiting for the morning digest now (the same messages, without the update notice) and then one line: `Sent <N> jobs`, `Sent <k> of <m> messages; some jobs may be missing`, `Sending failed; the jobs stay waiting` or `Nothing is waiting`, plus `<K> more waiting, send /digest again` when more than `DIGEST_MAX_ITEMS` jobs wait. Jobs it sends do not appear in the next morning digest. It answers `A digest is already running.` while one runs and `The daemon is not ready yet, try again in a minute.` during the first cycle after a start. A running scrape cycle does not block it.
 - `/stats` shows the last 7 days per role: calls, new jobs and relevant jobs (evaluated with a score at or above the digest threshold). Failed calls are counted separately from empty results, so a blocked board is not blamed on the query.
 - `/test <role>` is a small trial search: at most one per 5 minutes, at most 3 calls with 5 results each, only on the boards enabled in `SCRAPER_ENABLED_BOARDS` (LinkedIn only when you add the word `linkedin`), and it never saves anything. It reports rows, new postings, the pre-filtered share and example titles. It does **not** measure relevance.
+
+### Sharing the bot with someone
+
+Up to 5 people can pair with one bot, for example a relative who looks for a job and you, to watch and help. They share **one profile and one conversation**: there are no separate profiles or job lists.
+
+- **Adding a person**: any member sends `/invite` (or runs `jobspy-coach bot invite` on the computer that runs the bot). The bot answers with a one-time code, valid for 15 minutes, and a `t.me` start link. The new person opens the link and presses **Start**, or sends `/start <code>` to the bot in a private chat. The daemon must be running. 5 wrong codes lock joining until the daemon restarts or a member sends `/invite` again.
+- **Everyone sees everything**: every reply of the bot, every proposal, the run reports, WOW alerts and the digests go to every member. What one member types, which button they press and the files they send (copied, for example a CV) are shown to the others as `@name wrote: ...`, `@name pressed "Confirm"`, `@name sent this file:`.
+- **Everyone can act**: any member can change the profile, answer the setup interview, confirm or cancel a proposal (it is applied once, whoever presses first; the buttons disappear in every chat), `/undo` and so on. The bot makes no difference between members.
+- **One consent for the language model**: when free text is first sent, every member sees the notice, and one `Yes` from any member covers the shared chat; the others see who pressed it. A person who joins later gets the notice as a message.
+- **The owner**: the first paired account owns the conversation, and `TELEGRAM_CHAT_ID` stays its chat. `/members` lists everyone. `/remove_member <n>` removes anyone except the owner, and the removed person is told. To remove the owner, `jobspy-coach bot unpair` removes everybody.
+- After a daemon restart, buttons on messages sent before the restart still work in every chat, but pressing one may leave the copies in the other chats with their (now inactive) buttons.
 
 ### Talking to the bot
 
@@ -318,7 +331,7 @@ All settings are managed via environment variables (or defined in `.env`) and va
 | `LLM_BREAKER_FAILURES` | `3` | Consecutive failures that open a provider's circuit breaker. |
 | `LLM_BREAKER_COOLDOWN_SECONDS` | `600.0` | Breaker cooldown before a single half-open probe. |
 | `TELEGRAM_BOT_TOKEN` | *(required)* | Telegram Bot API token from `@BotFather` (written by `init`). |
-| `TELEGRAM_CHAT_ID` | *(set by pairing)* | Chat receiving notifications. Written by `init` / `/start <code>`; an existing value is adopted as the paired chat; `bot unpair` blanks it. |
+| `TELEGRAM_CHAT_ID` | *(set by pairing)* | Chat receiving notifications (the owner's chat; other paired members get copies). Written by `init` / `/start <code>`; an existing value is adopted as the paired chat; `bot unpair` blanks it. |
 | `TELEGRAM_BOT_POLLING` | `true` | Run the Telegram bot (long polling) inside the daemon. Set `false` when another program polls the same token. |
 | `SCRAPE_INTERVAL_HOURS` | `6` | Hours between automatic background scrape pipeline cycles. With many LinkedIn queries a pass can take 15-30 minutes (12 s cooldown), so `12` is a reasonable choice for large query sets. |
 | `DIGEST_TIME_CET` | `09:00` | Daily 24-hour time (`HH:MM`) when the morning digest is dispatched. |
@@ -419,7 +432,9 @@ Every command first imports a legacy `queries.json` / `.candidate_profile.md` if
 ```bash
 jobspy-coach init                       # interactive: credentials (hidden), Telegram pairing, paused starter profile, optional daemon start
 jobspy-coach init --skip-credentials --no-start --language en   # no credential prompts, do not start the daemon
-jobspy-coach bot unpair                 # forget the paired Telegram account and blank TELEGRAM_CHAT_ID (restart the daemon after)
+jobspy-coach bot unpair                 # forget the paired Telegram account and every member, blank TELEGRAM_CHAT_ID (restart the daemon after)
+jobspy-coach bot invite                 # a one-time code that adds one more person (they share the profile and the chat)
+jobspy-coach bot members                # list the people who share the bot
 jobspy-coach profile preview            # compiled queries, calls per cycle, estimated duration, warnings
 jobspy-coach profile export             # writes local/profile-export.yaml (--path PATH, --force)
 jobspy-coach profile import FILE.yaml   # validated, versioned (the last 10 versions are kept); prints the diff
@@ -584,7 +599,7 @@ sudo journalctl -u jobspy-coach.service -n 100 --no-pager
 
 ## Testing
 
-The project is covered by **2,348 unit and end-to-end integration tests** (no network access needed). One additional `live` smoke test makes two real provider calls and is skipped by default.
+The project is covered by **2,427 unit and end-to-end integration tests** (no network access needed). One additional `live` smoke test makes two real provider calls and is skipped by default.
 
 ### Run All Tests
 
