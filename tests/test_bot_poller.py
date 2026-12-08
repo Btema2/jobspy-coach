@@ -9,7 +9,7 @@ import pytest
 from src.bot.auth import Authorizer, format_code, issue_pairing_code, member_joined_reply
 from src.bot.client import TelegramBotClient
 from src.bot.fanout import FanoutClient
-from src.bot.poller import BotPoller
+from src.bot.poller import ERROR_REPLY, BotPoller
 from src.bot.state import BotStateStore, Pairing
 from src.bot.updates import OutgoingMessage, Update
 from src.storage.db import Database
@@ -672,3 +672,36 @@ def test_a_wrong_invite_code_is_answered_to_the_sender_only(telegram, state, tmp
 
     assert _sent(telegram) == [(333, "Pairing code not accepted.")]
     assert changes == []
+
+
+def test_a_failing_echo_still_handles_the_update_in_the_shared_chat(telegram, state, tmp_path, monkeypatch, caplog):
+    poller, router, _, _ = _make_shared(telegram, state, tmp_path)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("<SECRET-TEXT>")
+
+    monkeypatch.setattr(poller, "_echo", boom)
+    monkeypatch.setattr(state, "set_member_name", boom)
+    with caplog.at_level(logging.DEBUG):
+        poller.process(message_update(1, "hi", user_id=MEMBER, chat_id=MEMBER, username="mom_new1"))
+
+    assert router.handled[0].chat_id == OWNER  # never a second conversation keyed by the member's chat
+    assert "<SECRET-TEXT>" not in caplog.text
+
+
+def test_unreadable_members_are_not_handled_in_a_members_own_chat(telegram, state, tmp_path, monkeypatch):
+    poller, router, _, _ = _make_shared(telegram, state, tmp_path)
+    real = state.list_members
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) > 1:  # the authorizer's read works, the share step's read fails
+            raise RuntimeError("database is locked")
+        return real()
+
+    monkeypatch.setattr(state, "list_members", flaky)
+    poller.process(message_update(1, "hi", user_id=MEMBER, chat_id=MEMBER))
+
+    assert router.handled == []
+    assert _sent(telegram) == [(MEMBER, ERROR_REPLY)]

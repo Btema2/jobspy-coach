@@ -203,8 +203,10 @@ class BotPoller:
                 logger.debug("answerCallbackQuery failed: %s", type(exc).__name__)
         try:
             update = self._share(update)
-        except Exception as exc:  # the echo is a courtesy: the update is still handled
-            logger.warning("sharing update %d failed: %s", update.update_id, type(exc).__name__)
+        except Exception as exc:  # unknown members: never run it under a member's own chat (a second conversation)
+            logger.error("reading the members failed on update %d: %s", update.update_id, type(exc).__name__)
+            self._send(update.chat_id, [OutgoingMessage(ERROR_REPLY)], direct=True)
+            return
         try:
             if (
                 self._router.is_mutating(update)
@@ -227,17 +229,25 @@ class BotPoller:
     # --- several members ------------------------------------------------------------------------
 
     def _share(self, update: Update) -> Update:
-        """Store a changed member name, show the update to the other members, then key it to the owner's chat."""
+        """Store a changed member name, show the update to the other members, then key it to the owner's chat.
+
+        Only reading the members may raise; the name and the echo are courtesies whose failures are logged."""
         members = self._state.list_members()
         sender = next((m for m in members if m.user_id == update.user_id), None)
         if sender is None:
             return update
         if update.sender_name and update.sender_name != sender.name:
-            self._state.set_member_name(sender.user_id, update.sender_name)
+            try:
+                self._state.set_member_name(sender.user_id, update.sender_name)
+            except Exception as exc:
+                logger.warning("storing a member name failed: %s", type(exc).__name__)
         others = [m for m in members if m.user_id != sender.user_id]
         if not others:
             return update
-        self._echo(update, others)
+        try:
+            self._echo(update, others)
+        except Exception as exc:
+            logger.warning("showing update %d to the other members failed: %s", update.update_id, type(exc).__name__)
         owner = members[0]
         if update.chat_id == owner.chat_id:
             return update
