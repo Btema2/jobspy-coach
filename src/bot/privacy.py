@@ -23,6 +23,12 @@ CONSENT_NOTICE = (
     "Choose below to continue; the commands (/help) work without any language model."
 )
 
+# Sent (without buttons) to a person who joins a chat where a member already accepted the notice above.
+SHARED_CONSENT_NOTE = (
+    "Language-model use was already accepted in this shared chat. What that means:\n"
+    + CONSENT_NOTICE.rsplit(" Choose below", 1)[0]
+)
+
 # Every repetition is bounded, so hostile input cannot make the matching quadratic.
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63}){0,8}\.[A-Za-z]{2,24}"

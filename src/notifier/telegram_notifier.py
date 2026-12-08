@@ -20,6 +20,8 @@ class TelegramNotifier:
     ):
         self.token = token
         self.chat_id = chat_id
+        # Further members' chats (the bot's shared conversation): every message also goes to each of them.
+        self.extra_chat_ids: List[str] = []
         self.timeout = timeout
         self.api_url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         self._external_client = client is not None
@@ -55,13 +57,30 @@ class TelegramNotifier:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
+    def _recipients(self) -> List[str]:
+        recipients = [str(self.chat_id)]
+        for chat in self.extra_chat_ids or ():
+            chat = str(chat).strip()
+            if chat and chat not in recipients:
+                recipients.append(chat)
+        return recipients
+
     def send_message(self, html_text: str, reply_markup: Optional[Dict[str, Any]] = None) -> bool:
+        """Send to the alert chat and to every further member; True when at least one of them got it."""
         if not self.token or not self.chat_id:
             logger.warning("Telegram Bot Token or Chat ID not configured. Skipping notification.")
             return False
+        delivered = False
+        for index, chat in enumerate(self._recipients()):
+            if self._send_one(chat, html_text, reply_markup):
+                delivered = True
+            elif index > 0:  # the chat id is private: the member's position only
+                logger.warning("Telegram notification not delivered to member %d", index + 1)
+        return delivered
 
+    def _send_one(self, chat_id: str, html_text: str, reply_markup: Optional[Dict[str, Any]]) -> bool:
         payload: Dict[str, Any] = {
-            "chat_id": self.chat_id,
+            "chat_id": chat_id,
             "text": html_text,
             "parse_mode": "HTML",
             "link_preview_options": {"is_disabled": True},

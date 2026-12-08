@@ -35,7 +35,9 @@ from src.bot.commands import (
     CommandRouter,
 )
 from src.bot.conversation_store import ConversationStore
+from src.bot.fanout import FanoutClient
 from src.bot.poller import BotPoller
+from src.bot.privacy import CONSENT_VERSION, SHARED_CONSENT_NOTE
 from src.bot.render import esc
 from src.bot.state import BotStateStore
 from src.config import get_settings
@@ -386,6 +388,7 @@ class DaemonService:
         self._bot_thread: Optional[threading.Thread] = None
         self._bot_router: Optional[CommandRouter] = None
         self._conversation_thread: Optional[threading.Thread] = None
+        self._fanout: Optional[FanoutClient] = None  # the bot's client: the shared chat reaches every member
         self.chat_llm: Optional[ChatLLM] = None
         self._chat_unconfigured_until = 0.0  # time.monotonic() until which the chat path skips the chain build
         self._chain_lock = threading.Lock()
@@ -402,6 +405,7 @@ class DaemonService:
         self._rules_dropped_warned = False
         self._alerted: set = set()
         self._alert_lock = threading.Lock()
+        self._refresh_recipients()  # alerts and digests reach every paired member, with or without the bot
 
     # ----- profile -----
 
@@ -1308,6 +1312,36 @@ class DaemonService:
 
     # ----- bot -----
 
+    def _refresh_recipients(self) -> None:
+        """Point the fan-out client and the notifier at the current members (the owner and the others)."""
+        try:
+            members = BotStateStore(self.db).list_members()
+        except Exception as exc:  # alerts keep going to TELEGRAM_CHAT_ID
+            logger.warning("could not read the bot members: %s", type(exc).__name__)
+            return
+        owner = members[0].chat_id if members else None
+        others = [m.chat_id for m in members[1:]]
+        if self._fanout is not None:
+            self._fanout.set_members(owner, others)
+        try:
+            self.notifier.extra_chat_ids = [str(chat) for chat in others]
+        except Exception as exc:  # a notifier double without the attribute
+            logger.debug("notifier has no member list: %s", type(exc).__name__)
+
+    def _on_member_change(self) -> None:
+        """A member joined or was removed (poller thread): replies and alerts follow without a restart."""
+        self._refresh_recipients()
+
+    def _join_notes(self) -> List[str]:
+        """What a person who joins is told besides the welcome: the shared consent, when it was given."""
+        try:
+            pairing = BotStateStore(self.db).get_pairing()
+            if pairing is not None and ConversationStore(self.db).has_consent(pairing.chat_id, CONSENT_VERSION):
+                return [SHARED_CONSENT_NOTE]
+        except Exception as exc:
+            logger.warning("could not read the consent state: %s", type(exc).__name__)
+        return []
+
     def _on_paired(self, chat_id: int) -> None:
         """A new pairing: alerts and digests go to the paired chat from now on, without a restart.
 
@@ -1316,6 +1350,7 @@ class DaemonService:
         then the three conversation tables are cleared.
         """
         self.notifier.chat_id = str(chat_id)
+        self._refresh_recipients()
         try:
             store = ConversationStore(self.db)
             if self._bot_router is not None:
@@ -1338,12 +1373,17 @@ class DaemonService:
         if not settings.telegram_bot_token or not settings.telegram_bot_polling:
             return None
         try:
-            client = TelegramBotClient(settings.telegram_bot_token, stop_event=self._shutdown_requested)
+            client = FanoutClient(
+                TelegramBotClient(settings.telegram_bot_token, stop_event=self._shutdown_requested)
+            )
+            self._fanout = client
             state = BotStateStore(Database(self.db.db_path))
             adopt_chat_id(state, settings.telegram_chat_id)
             pairing = state.get_pairing()
             if not self.notifier.chat_id and pairing is not None:
                 self.notifier.chat_id = str(pairing.chat_id)
+            self._refresh_recipients()
+            authorizer = Authorizer(state)
             env_path = Path(".env")
             # Always built: without a key ``available()`` is False and free text answers "not configured".
             # It drives the chain's own providers (shared limiters and budget), stops only at process shutdown.
@@ -1359,16 +1399,20 @@ class DaemonService:
                 cycle_guard=self.cycle_guard,
                 stop_event=self._shutdown_requested,
                 chat_llm=self.chat_llm,
+                issue_invite=authorizer.issue_invite,
+                on_member_change=self._on_member_change,
             )
             router = CommandRouter(ctx, client=client)
             poller = BotPoller(
                 client,
                 state,
-                Authorizer(state),
+                authorizer,
                 router,
                 stop_event=self._shutdown_requested,
                 env_path=env_path,
                 on_paired=self._on_paired,
+                on_member_change=self._on_member_change,
+                join_notes=self._join_notes,
                 commands=COMMANDS,
             )
             self._bot_router = router
