@@ -5,10 +5,13 @@ import pytest
 
 from src.bot.auth import (
     CODE_ALPHABET,
+    MAX_MEMBERS,
     MAX_PAIRING_ATTEMPTS,
     PAIRING_TTL_SECONDS,
     AuthDecision,
     Authorizer,
+    MemberLimitReached,
+    NotPaired,
     adopt_chat_id,
     format_code,
     generate_pairing_code,
@@ -203,3 +206,113 @@ def test_forwarded_messages_are_rejected_even_from_the_paired_user(state):
     assert auth.decide(parse_update(raw)) is AuthDecision.REJECT
     assert parse_update(raw).command is None
     assert auth.decide(_msg("/undo")) is AuthDecision.ACCEPT
+
+
+# --- several members --------------------------------------------------------------------------------
+
+MEMBER_REPLY_ONE = (
+    "Paired. You share this bot's profile with 1 other member: what you send here and what the bot answers "
+    "is shown to everyone. Send /help to see the commands."
+)
+
+
+def test_owner_pairing_stores_the_owner_name(state):
+    auth = Authorizer(state, clock=Clock())
+    code = issue_pairing_code(state, NOW)
+
+    outcome = auth.try_pair(_msg(f"/start {code}", username="owner_name"))
+
+    assert (outcome.paired, outcome.added_member) == (True, False)
+    assert state.list_members()[0].name == "@owner_name"
+
+
+def test_second_person_joins_with_a_new_code_while_paired(state):
+    state.set_pairing(111, 111)
+    auth = Authorizer(state, clock=Clock())
+    stranger = _msg("/start ABCD-EFGH", user_id=222, chat_id=222)
+    assert auth.decide(stranger) is AuthDecision.REJECT  # no code pending: silent, no attempt counted
+    assert state.get_pairing_code() is None
+
+    code = auth.issue_invite()
+    joining = _msg(f"/start {format_code(code)}", user_id=222, chat_id=222, username="mom_42")
+    assert auth.decide(joining) is AuthDecision.PAIRING_ATTEMPT
+    outcome = auth.try_pair(joining)
+
+    assert (outcome.paired, outcome.added_member) == (True, True)
+    assert outcome.reply == MEMBER_REPLY_ONE
+    assert state.get_pairing() == Pairing(111, 111)  # the owner (the shared conversation's chat) is unchanged
+    assert [(m.user_id, m.name) for m in state.list_members()] == [(111, None), (222, "@mom_42")]
+    assert state.get_pairing_code() is None  # single use
+    assert auth.decide(_msg("/undo", user_id=222, chat_id=222)) is AuthDecision.ACCEPT
+    assert auth.decide(parse_update(callback_update(5, "x", user_id=222, chat_id=222))) is AuthDecision.ACCEPT
+    third = _msg(f"/start {code}", user_id=333, chat_id=333)
+    assert auth.decide(third) is AuthDecision.REJECT
+
+
+def test_member_outside_its_private_chat_is_rejected(state):
+    state.set_pairing(111, 111)
+    state.add_member(222, 222, None)
+    auth = Authorizer(state, clock=Clock())
+
+    assert auth.decide(_msg("/undo", user_id=222, chat_id=-100, chat_type="group")) is AuthDecision.REJECT
+    assert auth.decide(_msg("/undo", user_id=222, chat_id=111)) is AuthDecision.REJECT  # the owner's chat id
+    assert auth.decide(_msg("/undo", user_id=111, chat_id=222)) is AuthDecision.REJECT
+    forwarded = message_update(1, "/undo", user_id=222, chat_id=222)
+    forwarded["message"]["forward_origin"] = {"type": "user"}
+    assert auth.decide(parse_update(forwarded)) is AuthDecision.REJECT
+
+
+def test_a_member_sending_a_code_is_just_a_command(state):
+    state.set_pairing(111, 111)
+    auth = Authorizer(state, clock=Clock())
+    code = auth.issue_invite()
+    assert auth.decide(_msg(f"/start {code}")) is AuthDecision.ACCEPT
+    assert state.get_pairing_code() is not None  # still there for the invited person
+
+
+def test_member_limit(state):
+    state.set_pairing(1, 1)
+    for user in range(2, MAX_MEMBERS + 1):
+        state.add_member(user, user, None)
+    auth = Authorizer(state, clock=Clock())
+    with pytest.raises(MemberLimitReached):
+        auth.issue_invite()
+
+    issue_pairing_code(state, NOW)  # e.g. from the CLI
+    assert auth.decide(_msg("/start ABCD-EFGH", user_id=99, chat_id=99)) is AuthDecision.REJECT
+
+
+def test_wrong_codes_while_paired_lock_joining_but_not_members(state):
+    state.set_pairing(111, 111)
+    auth = Authorizer(state, clock=Clock())
+    code = auth.issue_invite()
+    wrong = _msg("/start ZZZZ-ZZZZ", user_id=222, chat_id=222)
+    for _ in range(MAX_PAIRING_ATTEMPTS):
+        assert auth.decide(wrong) is AuthDecision.PAIRING_ATTEMPT
+        assert auth.try_pair(wrong).paired is False
+
+    assert auth.pairing_locked is True
+    assert auth.decide(_msg(f"/start {code}", user_id=222, chat_id=222)) is AuthDecision.REJECT
+    assert auth.decide(_msg("/help")) is AuthDecision.ACCEPT
+
+    fresh = auth.issue_invite()  # a member asked for a new code: the lock is lifted, 5 new guesses
+    assert auth.pairing_locked is False
+    assert state.get_pairing_code().attempts == 0
+    joining = _msg(f"/start {fresh}", user_id=222, chat_id=222)
+    assert auth.decide(joining) is AuthDecision.PAIRING_ATTEMPT
+    assert auth.try_pair(joining).added_member is True
+
+
+def test_member_reply_counts_the_others(state):
+    state.set_pairing(1, 1)
+    state.add_member(2, 2, None)
+    auth = Authorizer(state, clock=Clock())
+    code = auth.issue_invite()
+    outcome = auth.try_pair(_msg(f"/start {code}", user_id=3, chat_id=3))
+    assert "with 2 other members:" in outcome.reply
+
+
+def test_issue_invite_needs_a_pairing(state):
+    auth = Authorizer(state, clock=Clock())
+    with pytest.raises(NotPaired):
+        auth.issue_invite()
