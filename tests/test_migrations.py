@@ -350,6 +350,14 @@ def test_migration_8_structured_fit_on_an_existing_database(tmp_path: Path, monk
     finally:
         conn.close()
 
+    from src.profile.snapshot import WorkLocations
+    from src.profile.store import ProfileStore
+
+    snap = ProfileStore(Database(db_file)).read_snapshot()
+    assert snap is not None and snap.version == 3 and snap.fields.persona == "<PERSONA>"
+    assert snap.fields.wow_threshold == 9.0 and snap.fields.paused is True
+    assert snap.fields.candidate_languages == () and snap.fields.work_locations == WorkLocations()
+
 
 def test_migration_8_second_run_changes_nothing(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "m8twice.db"

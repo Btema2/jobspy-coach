@@ -9,7 +9,28 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.profile.errors import ProfileValidationError
 
-SNAPSHOT_SCHEMA = 2
+SNAPSHOT_SCHEMA = 3
+
+LANGUAGE_LEVELS = ("A1", "A2", "B1", "B2", "C1", "C2", "native")
+UNKNOWN_MODES = ("check", "reject")
+ANY_COUNTRY = "any"
+
+
+@dataclass(frozen=True)
+class CandidateLanguage:
+    code: str  # ISO 639-1, two lower-case letters
+    level: str  # one of LANGUAGE_LEVELS
+
+
+@dataclass(frozen=True)
+class WorkLocations:
+    hybrid_onsite_cities: Tuple[str, ...] = ()  # display names as the user typed them
+    remote_countries: Tuple[str, ...] = ()  # KNOWN_COUNTRIES keys, or exactly (ANY_COUNTRY,)
+    unknown_mode: str = "check"  # one of UNKNOWN_MODES
+
+    @property
+    def is_set(self) -> bool:
+        return bool(self.hybrid_onsite_cities or self.remote_countries)
 
 
 @dataclass(frozen=True)
@@ -26,6 +47,8 @@ class ProfileFields:
     digest_threshold: float = 6.5
     max_calls_per_cycle: int = 100
     paused: bool = False
+    candidate_languages: Tuple[CandidateLanguage, ...] = ()
+    work_locations: WorkLocations = WorkLocations()
 
 
 @dataclass(frozen=True)
@@ -93,13 +116,41 @@ class VersionInfo:
 # --- dict shape -------------------------------------------------------------------------------
 
 _TOP_KEYS = {"snapshot_schema", "profile", "roles", "markets", "pinned_queries", "rules"}
+_LANGUAGE_KEYS = {"code", "level"}
+_WORK_LOCATION_KEYS = {"hybrid_onsite_cities", "remote_countries", "unknown_mode"}
+
+
+def candidate_languages_to_data(languages: Tuple[CandidateLanguage, ...]) -> List[Dict[str, str]]:
+    """JSON-safe form of ``candidate_languages`` (also the stored column value)."""
+    return [{"code": lang.code, "level": lang.level} for lang in languages]
+
+
+def work_locations_to_data(locations: WorkLocations) -> Dict[str, Any]:
+    """JSON-safe form of ``work_locations`` (also the stored column value)."""
+    return {
+        "hybrid_onsite_cities": list(locations.hybrid_onsite_cities),
+        "remote_countries": list(locations.remote_countries),
+        "unknown_mode": locations.unknown_mode,
+    }
+
+
+def _fields_to_dict(fields: ProfileFields) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for f in dc_fields(ProfileFields):
+        value = getattr(fields, f.name)
+        if f.name == "candidate_languages":
+            value = candidate_languages_to_data(value)
+        elif f.name == "work_locations":
+            value = work_locations_to_data(value)
+        out[f.name] = value
+    return out
 
 
 def snapshot_to_dict(s: ProfileSnapshot) -> Dict[str, Any]:
     """JSON/YAML-safe dict of the snapshot (``version`` is stored beside it, not inside)."""
     return {
         "snapshot_schema": SNAPSHOT_SCHEMA,
-        "profile": {f.name: getattr(s.fields, f.name) for f in dc_fields(ProfileFields)},
+        "profile": _fields_to_dict(s.fields),
         "roles": [
             {
                 "name": r.name,
@@ -145,8 +196,9 @@ def upgrade_snapshot_dict(d: Dict[str, Any]) -> Dict[str, Any]:
 
     A definition field that still equals an earlier seed text exactly is replaced by the current seed body
     (the rubric template supplies the band header and numbers; the current bodies are declarative); edited
-    text is left alone. Stamp 1 becomes 2; stamp 2 gets the same replacement, so the short-lived first Branch 3
-    wording is upgraded too, and a current snapshot is returned unchanged. Other stamps are refused.
+    text is left alone. Stamps 1, 2 and 3 are accepted and all get the same (idempotent) replacement, so the
+    short-lived first Branch 3 wording is upgraded too; the structured preferences that stamp 3 added are
+    simply absent from older dicts and parse as their defaults. The stamp becomes 3. Other stamps are refused.
     """
     if not isinstance(d, dict):
         raise ProfileValidationError("snapshot must be a mapping")
@@ -157,7 +209,7 @@ def upgrade_snapshot_dict(d: Dict[str, Any]) -> Dict[str, Any]:
         raise ProfileValidationError(
             f"snapshot_schema {stamp} is newer than this version supports ({SNAPSHOT_SCHEMA})"
         )
-    if stamp not in (1, SNAPSHOT_SCHEMA):
+    if stamp not in (1, 2, SNAPSHOT_SCHEMA):
         raise ProfileValidationError(f"unsupported snapshot_schema {stamp}")
     from src.profile.legacy_seed import LEGACY_FIELD_UPGRADES  # lazy: legacy_seed imports this module
 
@@ -253,6 +305,47 @@ def _list(d: dict, key: str, p: _Problems) -> list:
     return list(val)
 
 
+def _parse_languages(raw: Any, where: str, p: _Problems) -> Tuple[CandidateLanguage, ...]:
+    if not isinstance(raw, (list, tuple)):
+        p.add(f"{where}: expected a list")
+        return ()
+    languages: List[CandidateLanguage] = []
+    for i, item in enumerate(raw):
+        w = f"{where}[{i}]"
+        if _check_keys(item, w, _LANGUAGE_KEYS, _LANGUAGE_KEYS, p):
+            languages.append(CandidateLanguage(_str(item, "code", w, "", p), _str(item, "level", w, "", p)))
+    return tuple(languages)
+
+
+def _parse_work_locations(raw: Any, where: str, p: _Problems) -> WorkLocations:
+    if not _check_keys(raw, where, _WORK_LOCATION_KEYS, set(), p):
+        return WorkLocations()
+    return WorkLocations(
+        hybrid_onsite_cities=_str_tuple(raw, "hybrid_onsite_cities", where, p),
+        remote_countries=_str_tuple(raw, "remote_countries", where, p),
+        unknown_mode=_str(raw, "unknown_mode", where, WorkLocations().unknown_mode, p),
+    )
+
+
+def candidate_languages_from_data(raw: Any) -> Tuple[CandidateLanguage, ...]:
+    """Strictly parse the stored / exported form; a wrong shape raises ``ProfileValidationError``."""
+    p = _Problems()
+    languages = _parse_languages(raw, "candidate_languages", p)
+    if p.messages:
+        raise ProfileValidationError(p.messages)
+    return languages
+
+
+def work_locations_from_data(raw: Any) -> WorkLocations:
+    """Strictly parse the stored / exported form (``{}`` is ``WorkLocations()``); a wrong shape raises
+    ``ProfileValidationError``."""
+    p = _Problems()
+    locations = _parse_work_locations(raw, "work_locations", p)
+    if p.messages:
+        raise ProfileValidationError(p.messages)
+    return locations
+
+
 def _parse_fields(raw: Any, p: _Problems) -> ProfileFields:
     names = {f.name for f in dc_fields(ProfileFields)}
     if raw is None:
@@ -274,6 +367,14 @@ def _parse_fields(raw: Any, p: _Problems) -> ProfileFields:
         digest_threshold=_float(raw, "digest_threshold", w, defaults.digest_threshold, p),
         max_calls_per_cycle=_int(raw, "max_calls_per_cycle", w, defaults.max_calls_per_cycle, p),
         paused=_bool(raw, "paused", w, False, p),
+        candidate_languages=(
+            _parse_languages(raw["candidate_languages"], f"{w}.candidate_languages", p)
+            if "candidate_languages" in raw else ()
+        ),
+        work_locations=(
+            _parse_work_locations(raw["work_locations"], f"{w}.work_locations", p)
+            if "work_locations" in raw else WorkLocations()
+        ),
     )
 
 

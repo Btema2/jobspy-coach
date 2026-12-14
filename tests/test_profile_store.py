@@ -6,6 +6,10 @@ import pytest
 
 from src.profile.errors import ProfileCompileError, ProfileValidationError, VersionConflict
 from src.profile.snapshot import (
+    ANY_COUNTRY,
+    LANGUAGE_LEVELS,
+    UNKNOWN_MODES,
+    CandidateLanguage,
     Market,
     PinnedQuery,
     ProfileFields,
@@ -13,6 +17,7 @@ from src.profile.snapshot import (
     Role,
     RoleTerm,
     Rule,
+    WorkLocations,
     snapshot_from_dict,
     snapshot_to_dict,
 )
@@ -156,7 +161,7 @@ def test_snapshot_dict_roundtrip():
     snap = _snapshot()
     data = snapshot_to_dict(snap)
 
-    assert data["snapshot_schema"] == 2
+    assert data["snapshot_schema"] == 3
     assert set(data) == {"snapshot_schema", "profile", "roles", "markets", "pinned_queries", "rules"}
     assert "version" not in data
     assert snapshot_from_dict(data, version=7) == replace(snap, version=7)
@@ -227,4 +232,161 @@ def test_read_snapshot_lets_sql_errors_propagate(db: Database, store: ProfileSto
         conn.commit()
 
     with pytest.raises(sqlite3.OperationalError):
+        store.read_snapshot()
+
+
+# --- structured preferences (snapshot schema 3) ----------------------------------------------------
+
+_LANGS = (CandidateLanguage("en", "C1"), CandidateLanguage("de", "B1"), CandidateLanguage("es", "native"))
+_WL = WorkLocations(("Lisbon", "Porto"), ("portugal",), "reject")
+
+
+def _with_preferences(persona: str = "<PERSONA>") -> ProfileSnapshot:
+    snap = _snapshot(persona)
+    return replace(snap, fields=replace(snap.fields, candidate_languages=_LANGS, work_locations=_WL))
+
+
+def test_preference_constants_and_defaults():
+    assert LANGUAGE_LEVELS == ("A1", "A2", "B1", "B2", "C1", "C2", "native")
+    assert UNKNOWN_MODES == ("check", "reject")
+    assert ANY_COUNTRY == "any"
+    fields = ProfileFields()
+    assert fields.candidate_languages == ()
+    assert fields.work_locations == WorkLocations()
+    assert WorkLocations().unknown_mode == "check"
+    assert WorkLocations().is_set is False
+    assert WorkLocations(unknown_mode="reject").is_set is False
+    assert WorkLocations(hybrid_onsite_cities=("Lisbon",)).is_set is True
+    assert WorkLocations(remote_countries=(ANY_COUNTRY,)).is_set is True
+    names = [f.name for f in __import__("dataclasses").fields(ProfileFields)]
+    assert names[-3:] == ["paused", "candidate_languages", "work_locations"]
+
+
+def test_snapshot_dict_encodes_preferences():
+    data = snapshot_to_dict(_with_preferences())
+
+    assert data["profile"]["candidate_languages"] == [
+        {"code": "en", "level": "C1"}, {"code": "de", "level": "B1"}, {"code": "es", "level": "native"},
+    ]
+    assert data["profile"]["work_locations"] == {
+        "hybrid_onsite_cities": ["Lisbon", "Porto"], "remote_countries": ["portugal"], "unknown_mode": "reject",
+    }
+    assert snapshot_from_dict(data, version=4) == replace(_with_preferences(), version=4)
+
+
+def test_empty_preferences_dict_is_the_schema_2_dict_plus_two_keys():
+    snap = ProfileSnapshot(ProfileFields(persona="<P>", paused=True), roles=(Role("<R>"),))
+
+    data = snapshot_to_dict(snap)
+
+    assert data == {
+        "snapshot_schema": 3,
+        "profile": {
+            "persona": "<P>", "core_role_definition": "", "adjacent_role_definition": "", "dealbreakers": "",
+            "bonus_criteria": "", "bonus_points": 1.5, "output_language": None, "target_level": None,
+            "wow_threshold": 8.5, "digest_threshold": 6.5, "max_calls_per_cycle": 100, "paused": True,
+            "candidate_languages": [],
+            "work_locations": {"hybrid_onsite_cities": [], "remote_countries": [], "unknown_mode": "check"},
+        },
+        "roles": [{"name": "<R>", "enabled": True, "terms": []}],
+        "markets": [],
+        "pinned_queries": [],
+        "rules": [],
+    }
+
+
+def test_schema_2_dict_without_the_new_keys_loads_with_empty_preferences():
+    data = snapshot_to_dict(_snapshot())
+    data["snapshot_schema"] = 2
+    del data["profile"]["candidate_languages"]
+    del data["profile"]["work_locations"]
+
+    loaded = snapshot_from_dict(data)
+
+    assert loaded == _snapshot()
+    assert loaded.fields.candidate_languages == () and loaded.fields.work_locations == WorkLocations()
+
+
+def test_work_locations_keys_are_each_optional():
+    loaded = snapshot_from_dict(
+        {"snapshot_schema": 3, "profile": {"work_locations": {"remote_countries": ["any"]}}}
+    )
+    assert loaded.fields.work_locations == WorkLocations((), ("any",), "check")
+    assert snapshot_from_dict({"snapshot_schema": 3, "profile": {"work_locations": {}}}).fields.work_locations == (
+        WorkLocations()
+    )
+
+
+@pytest.mark.parametrize(
+    "profile, needle",
+    [
+        ({"candidate_languages": "en C1"}, "candidate_languages"),
+        ({"candidate_languages": [["en", "C1"]]}, "candidate_languages[0]"),
+        ({"candidate_languages": [{"code": "en"}]}, "level"),
+        ({"candidate_languages": [{"code": "en", "level": "C1", "note": "x"}]}, "note"),
+        ({"candidate_languages": [{"code": 1, "level": "C1"}]}, "code"),
+        ({"work_locations": ["Lisbon"]}, "work_locations"),
+        ({"work_locations": {"cities": ["Lisbon"]}}, "cities"),
+        ({"work_locations": {"hybrid_onsite_cities": "Lisbon"}}, "hybrid_onsite_cities"),
+        ({"work_locations": {"remote_countries": [1]}}, "remote_countries"),
+        ({"work_locations": {"unknown_mode": None}}, "unknown_mode"),
+    ],
+)
+def test_preference_shapes_are_strict(profile, needle):
+    with pytest.raises(ProfileValidationError) as exc:
+        snapshot_from_dict({"snapshot_schema": 3, "profile": profile})
+    assert any(needle in m for m in exc.value.messages)
+
+
+def test_schema_3_is_accepted_and_4_refused():
+    assert snapshot_from_dict({"snapshot_schema": 3}) == ProfileSnapshot(ProfileFields())
+    with pytest.raises(ProfileValidationError, match="newer"):
+        snapshot_from_dict({"snapshot_schema": 4})
+
+
+def test_store_roundtrip_with_preferences(store: ProfileStore):
+    snap = _with_preferences()
+    store.write_snapshot(snap, expected_version=0, label="create")
+
+    assert store.read_snapshot() == replace(snap, version=1)
+    assert store.load_version(1) == replace(snap, version=1)
+
+    store.write_snapshot(_snapshot("<TWO>"), expected_version=1, label="clear")
+    cleared = store.read_snapshot()
+    assert cleared is not None
+    assert cleared.fields.candidate_languages == () and cleared.fields.work_locations == WorkLocations()
+
+
+def test_store_reads_the_column_defaults_as_empty_preferences(db: Database, store: ProfileStore):
+    store.write_snapshot(_with_preferences(), expected_version=0, label="x")
+    with db._get_connection() as conn:
+        conn.execute("UPDATE profile SET candidate_languages = '[]', work_locations = '{}'")
+        conn.commit()
+
+    snap = store.read_snapshot()
+
+    assert snap is not None
+    assert snap.fields.candidate_languages == () and snap.fields.work_locations == WorkLocations()
+
+
+@pytest.mark.parametrize(
+    "column, value",
+    [
+        ("candidate_languages", "not json"),
+        ("candidate_languages", '{"code": "en"}'),
+        ("candidate_languages", '[{"code": "en"}]'),
+        ("candidate_languages", '["en"]'),
+        ("work_locations", "not json"),
+        ("work_locations", "[]"),
+        ("work_locations", '{"cities": []}'),
+        ("work_locations", '{"remote_countries": "portugal"}'),
+    ],
+)
+def test_store_wraps_damaged_preference_json_in_compile_error(db: Database, store: ProfileStore, column, value):
+    store.write_snapshot(_snapshot(), expected_version=0, label="x")
+    with db._get_connection() as conn:
+        conn.execute(f"UPDATE profile SET {column} = ?", (value,))
+        conn.commit()
+
+    with pytest.raises(ProfileCompileError, match="stored profile is unreadable"):
         store.read_snapshot()
