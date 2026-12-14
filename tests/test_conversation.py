@@ -2040,6 +2040,19 @@ def test_unknown_country_reasks_the_markets_question(svc, clock, telegram, turns
     assert conv_store.get_pending(111) is not None
 
 
+def test_unknown_remote_country_reasks_the_markets_question(svc, clock, telegram, turns, conv_store):
+    start_interview(svc, clock, telegram)
+    for text in SIX_SHORT[:-1]:
+        answer(svc, clock, text)
+    turns.add_draft(prop({"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon"],
+                          "remote_countries": ["Atlantis"]}))
+    answer(svc, clock, SIX_SHORT[-1])
+    shown = sent(telegram)
+    assert any(t.startswith("Not applied: Unknown country") for t in shown)
+    assert shown[-1] == conv.esc(QUESTIONS["markets"])
+    assert iv_context(conv_store)["current"] == "markets"
+
+
 def test_reask_after_the_question_cap_is_still_asked(svc, clock, telegram, turns, conv_store):
     start_interview(svc, clock, telegram)
     for slot in ("roles", "markets"):

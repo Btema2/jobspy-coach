@@ -175,6 +175,7 @@ _SLOT_BY_OP = {
     "add_role": "roles", "remove_role": "roles", "add_role_term": "roles", "remove_role_term": "roles",
     "add_rule": "avoid", "remove_rule": "avoid", "modify_rule": "avoid",
     "set_target_level": "level",
+    "set_work_locations": "markets", "set_candidate_languages": "languages",
 }
 
 
