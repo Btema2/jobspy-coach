@@ -200,12 +200,18 @@ def job_country(
     )
 
 
+def place_city(office_city: Optional[str], location: Optional[str]) -> Optional[str]:
+    """The city the hybrid / on-site decision reads: the office city read like a job location (a country,
+    region or remote word is no city), else the job city."""
+    city = job_city(office_city) if office_city and office_city.strip() else None
+    return city or job_city(location)
+
+
 def display_place(office_city: Optional[str], location: Optional[str]) -> Optional[str]:
-    """Where the job is, for display: the office city, else the job city, else the country name."""
-    if office_city and office_city.strip():
-        return " ".join(office_city.split())
-    city = job_city(location)
+    """Where the job is, for display: the city the decision reads (``place_city``), else the country the
+    location (then the office city) names."""
+    city = place_city(office_city, location)
     if city:
         return city
-    country = _location_country(location)
+    country = _location_country(location) or _location_country(office_city)
     return COUNTRIES[country].name if country is not None else None

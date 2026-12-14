@@ -14,7 +14,7 @@ them under their old names.
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-from src.evaluator.places import city_key, job_city, job_country
+from src.evaluator.places import city_key, job_city, job_country, place_city
 from src.evaluator.schemas import WORK_MODES, RequiredLanguageFact
 from src.filters.rules import CompiledRule
 
@@ -139,13 +139,6 @@ class FitDecision:
         return tuple(c.code for c in self.language_checks if c.verdict != LANGUAGE_OK)
 
 
-def _city_of(office_city: Optional[str], location: Optional[str]) -> Optional[str]:
-    """The office city (read like a job location: a country, region or remote word is no city), else the
-    job city."""
-    city = job_city(office_city) if office_city and office_city.strip() else None
-    return city or job_city(location)
-
-
 def _decide_remote(
     wl: WorkLocations, location: Optional[str], office_city: Optional[str], source_query: Optional[str]
 ) -> Tuple[str, str]:
@@ -175,7 +168,7 @@ def _decide_location(
     if mode in ("hybrid", "onsite"):
         if not wl.hybrid_onsite_cities:
             return LOCATION_MISMATCH, REASON_ONSITE_NOT_WANTED
-        city = _city_of(facts.office_city, location)
+        city = place_city(facts.office_city, location)
         if city is None:
             return LOCATION_UNCLEAR, REASON_CITY_UNKNOWN
         if _listed(city, wl):

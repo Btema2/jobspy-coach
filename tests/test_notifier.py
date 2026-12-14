@@ -777,6 +777,9 @@ def test_digest_item_carries_the_fit_lines_indented():
         ("remote", None, "Remote", "unclear", "remote_country_unknown", "📍 Remote — remote, country unclear (check)"),
         ("onsite", "Porto", "Porto", "mismatch", "onsite_not_wanted", "📍 On-site · Porto — office work, which you did not choose"),
         ("unknown", None, "Porto", "ok", "unknown_city_ok", "📍 Work mode not stated · Porto — in your cities"),
+        # the office city is read like the decision reads it: a remote word or a region is no city
+        ("hybrid", "Remote", "Porto, Porto, Portugal", "ok", "city_ok", "📍 Hybrid · Porto — in your cities"),
+        ("hybrid", "Europe", "Porto, Porto, Portugal", "ok", "city_ok", "📍 Hybrid · Porto — in your cities"),
     ],
 )
 def test_location_line_per_reason(mode, city, location, verdict, reason, line):

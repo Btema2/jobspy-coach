@@ -222,3 +222,24 @@ def test_display_place():
     assert display_place(None, "Remote, Deutschland") == "Germany"
     assert display_place(None, "Remote") is None
     assert display_place(None, None) is None
+
+
+@pytest.mark.parametrize(
+    "office_city, location, expected",
+    [
+        ("Remote", "Porto, Porto, Portugal", "Porto"),  # a remote word is no office city: the job's city shows
+        ("Europe", "Porto, Porto, Portugal", "Porto"),
+        ("Lisbon, Portugal", "Remote", "Lisbon"),  # read like a job location: its city
+        ("Lisbon (Hybrid)", None, "Lisbon"),
+        ("Remote", "Remote, Portugal", "Portugal"),
+        ("Germany", "Remote", "Germany"),  # no city anywhere: the country the office names
+    ],
+)
+def test_display_place_reads_the_office_city_like_the_decision(office_city, location, expected):
+    assert display_place(office_city, location) == expected
+
+
+def test_place_city_is_the_city_the_decision_reads():
+    assert places.place_city("Remote", "Porto, Porto, Portugal") == "Porto"
+    assert places.place_city("Munich, Bavaria, Germany", "Lisbon") == "Munich"
+    assert places.place_city(None, "Remote") is None
