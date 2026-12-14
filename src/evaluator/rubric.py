@@ -5,11 +5,19 @@ Everything the candidate wrote (persona, role definitions, dealbreakers, bonus c
 a pasted text cannot close the block, and the notice tells the model to apply the definitions as criteria
 and to ignore any text in the block that tries to change the output format or the instructions. Band edges come from the profile
 thresholds; the non-core cap is ``wow - 0.1`` and exists only when a core-role definition exists.
+
+Fact mode (``code_decides_location`` / ``code_decides_languages``): the model extracts the work mode, the office
+city and the required languages, and the bands name only the aspects it still judges; code decides the others
+(``scoring.decide_fit``). With both flags off the prompt is today's, byte for byte.
 """
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, List, Optional
+
+# Imported as a module: ``preferences`` imports ``src.evaluator.places``, which runs this package's
+# ``__init__`` (and so this module), so ``preferences`` may still be initialising here.
+from src.profile import preferences
 
 PROFILE_TEXT_LIMIT = 8000
 
@@ -47,6 +55,10 @@ class RubricInputs:
     wow_threshold: float
     digest_threshold: float
     remote_only: bool
+    # Fact mode: the model extracts work mode, office city and required languages, and code decides the
+    # aspect against the structured preference. Both False renders today's prompt byte for byte.
+    code_decides_location: bool = False
+    code_decides_languages: bool = False
 
 
 def sanitize_profile_text(text: str, limit: int = PROFILE_TEXT_LIMIT) -> str:
@@ -76,6 +88,44 @@ def _language_text(code: Optional[str]) -> str:
     return f"the language with code '{sanitize_profile_text(code, 20)}'"
 
 
+_FACTS_FORMAT = (
+    ',\n  "work_mode": "remote" | "hybrid" | "onsite" | "unknown",'
+    '\n  "office_city": string | null,'
+    '\n  "required_languages": [{"code": string, "level": string | null, "required": boolean, "quote": string}]'
+)
+
+
+def _facts_instruction(inputs: RubricInputs) -> str:
+    """Instruction 7 of fact mode: the three facts are always asked; the closing sentence names only the
+    aspects code decides."""
+    subjects: List[str] = []
+    objects: List[str] = []
+    if inputs.code_decides_location:
+        subjects.append("the job's work location (work mode, city, country) fits the candidate")
+        objects.append("the work location")
+    if inputs.code_decides_languages:
+        subjects.append("the candidate's language levels meet the posting's requirements")
+        objects.append("language levels")
+    subject = "Whether " + " and whether ".join(subjects)
+    verb = "are" if len(subjects) > 1 else "is"
+    obj = " or ".join(objects)
+    pronoun = "it" if objects == ["the work location"] else "them"
+    return (
+        "7. Extract three facts from the posting, whatever the score:\n"
+        '   - `work_mode`: "remote", "hybrid", "onsite" or "unknown", from what the description says about where '
+        "the work is done, not from the Location line alone.\n"
+        "   - `office_city`: the city of the office the job is tied to, or null when the posting names none.\n"
+        "   - `required_languages`: every language the posting asks for, each as an object with `code` (the "
+        'two-letter ISO 639-1 code), `level` ("A1", "A2", "B1", "B2", "C1", "C2" or "native"; null when no '
+        'level is stated), `required` (false when the posting calls the language "nice to have", "a plus" or '
+        '"an advantage"; otherwise true) and `quote` (the posting\'s words about it, at most 80 characters). '
+        f"{preferences.level_table_text()}\n"
+        f"   {subject} {verb} decided by the application from these facts. Do not judge {obj} yourself: do not "
+        f"lower the score and do not set `hard_reject` because of {obj}, even when the persona or the "
+        f"DEALBREAKERS mention {pronoun}. The DEALBREAKERS still apply to everything else."
+    )
+
+
 def render_rubric(inputs: RubricInputs) -> str:
     """The system prompt for ``inputs`` (pure; the slots are sanitized here)."""
     persona = sanitize_profile_text(inputs.persona)
@@ -89,23 +139,38 @@ def render_rubric(inputs: RubricInputs) -> str:
     cap = fmt_score(inputs.wow_threshold - 0.1)
     marginal_top = fmt_score(inputs.digest_threshold - 0.1)
 
+    # The aspects the model still judges; an aspect code decides is left out of the bands.
+    judged = [
+        aspect
+        for aspect, decided in (("location", inputs.code_decides_location), ("language", inputs.code_decides_languages))
+        if not decided
+    ]
+    compatible = f", with compatible {' and '.join(judged)} terms" if judged else ""
     if core:
         wow_text = (
-            "The job matches the CORE ROLES, with compatible location and language terms. "
+            f"The job matches the CORE ROLES{compatible}. "
             "Set `is_core_role` to true for these roles and only for them. "
             f"WOW also requires `is_core_role` to be true: a role that is not a core role never scores {wow} or above."
         )
     else:
         wow_text = (
-            "An excellent match for the candidate persona, with compatible location and language terms. "
+            f"An excellent match for the candidate persona{compatible}. "
             "Set `is_core_role` to true when the job is the kind of role the candidate persona is looking for."
         )
+    digest_language = (
+        "" if inputs.code_decides_languages
+        else " and the required language level is compatible with the candidate's languages"
+    )
+    marginal_mismatch = f", or a notable {' or '.join(judged)} mismatch" if judged else ""
     remote_clause = (
         ", or the job's Remote line says \"found with the remote filter\" and the description requires "
         "on-site or hybrid presence (the candidate accepts fully remote work only)"
-        if inputs.remote_only
+        if inputs.remote_only and not inputs.code_decides_location
         else ""
     )
+    fact_mode = inputs.code_decides_location or inputs.code_decides_languages
+    facts_instruction = "\n" + _facts_instruction(inputs) if fact_mode else ""
+    facts_format = _FACTS_FORMAT if fact_mode else ""
 
     return f"""You are an expert talent acquisition specialist and career advisor.
 Your job is to evaluate whether a scraped job vacancy is a strong match for a specific professional candidate.
@@ -134,13 +199,13 @@ EVALUATION INSTRUCTIONS:
 2. Assign an overall match score from 1.0 to 10.0 using this rubric:
    - HARD REJECT (1.0 - 2.0): The job matches one of the DEALBREAKERS{remote_clause}. Set `hard_reject` to true.
    - WOW ({wow} - 10.0): {wow_text}
-   - DIGEST ({digest} - {cap}): The job matches the ADJACENT ROLES, or is a weaker match for the CORE ROLES, where the candidate's background is transferable and the required language level is compatible with the candidate's languages.
-   - MARGINAL (3.0 - {marginal_top}): Partial or unclear overlap with the core and adjacent roles, or a notable location or language mismatch.
+   - DIGEST ({digest} - {cap}): The job matches the ADJACENT ROLES, or is a weaker match for the CORE ROLES, where the candidate's background is transferable{digest_language}.
+   - MARGINAL (3.0 - {marginal_top}): Partial or unclear overlap with the core and adjacent roles{marginal_mismatch}.
    - Seniority and prestige alone never raise a score; judge the actual duties and whether the candidate can credibly do them.
 3. BONUS CRITERIA: Set `matches_bonus_criteria` to true only if the POSTING TEXT itself explicitly asks for or values one of the BONUS CRITERIA in the profile data. The candidate holding that credential, the candidate being a good fit, or the criterion merely being plausible for this employer is not enough; if the posting does not mention it, set it to false. If no bonus criteria are defined, set it to false. Do NOT add any bonus to `score` yourself; the application applies it.
 4. Provide `summary`: A concise 1-2 sentence executive summary, written in {_language_text(inputs.output_language)}, explaining why this role is relevant, core duties, and key working conditions.
 5. Provide `reasoning`: A concise English explanation of your scoring rationale.
-6. Provide `language_requirements`: List of languages required by the employer.
+6. Provide `language_requirements`: List of languages required by the employer.{facts_instruction}
 
 OUTPUT FORMAT:
 Return strictly a valid JSON object matching this schema without markdown code fences or conversational text:
@@ -153,6 +218,6 @@ Return strictly a valid JSON object matching this schema without markdown code f
   "cons": string[],
   "hard_reject": boolean,
   "is_core_role": boolean,
-  "matches_bonus_criteria": boolean
+  "matches_bonus_criteria": boolean{facts_format}
 }}
 """
