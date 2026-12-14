@@ -1,0 +1,389 @@
+"""The location and language decision made in code from the facts the model extracted (design 2.4)."""
+import dataclasses
+import json
+
+import pytest
+
+from src.evaluator.schemas import JobEvaluationResult
+from src.evaluator.scoring import (
+    CAUSE_DEALBREAKER,
+    CAUSE_LANGUAGE,
+    CAUSE_LOCATION,
+    CAUSE_TITLE,
+    LANGUAGE_GAP,
+    LANGUAGE_OK,
+    LANGUAGE_STRETCH,
+    LOCATION_MISMATCH,
+    LOCATION_OK,
+    LOCATION_UNCLEAR,
+    REJECT_CAP,
+    STRETCH_PENALTY,
+    FitDecision,
+    JobFacts,
+    LanguageCheck,
+    RequiredLanguage,
+    ScoringPolicy,
+    decide_fit,
+    decide_wow,
+    facts_from_job,
+    facts_from_result,
+    final_score,
+    fit_columns,
+    reject_cause,
+    stored_reject_cause,
+)
+from src.profile.snapshot import CandidateLanguage, WorkLocations
+from src.storage.models import JobPosting
+
+LANGS = (("en", "C1"), ("de", "B1"), ("es", "native"))
+
+
+def _policy(cities=(), countries=(), mode="check", langs=(), wow=8.5, digest=6.5, core_cap=8.4):
+    return ScoringPolicy(
+        system_prompt="P",
+        wow_threshold=wow,
+        digest_threshold=digest,
+        core_cap=core_cap,
+        work_locations=WorkLocations(tuple(cities), tuple(countries), mode),
+        candidate_languages=tuple(CandidateLanguage(c, lvl) for c, lvl in langs),
+    )
+
+
+def _facts(mode="unknown", city=None, langs=()):
+    return JobFacts(mode, city, tuple(RequiredLanguage(*item) for item in langs))
+
+
+def _decide(facts, policy, location="", remote_verified=False, source_query=None):
+    return decide_fit(
+        facts, location=location, remote_verified=remote_verified, source_query=source_query, policy=policy
+    )
+
+
+# --- policy ---------------------------------------------------------------------------------------
+
+
+def test_policy_defaults_extract_no_facts():
+    policy = ScoringPolicy(system_prompt="P")
+    assert policy.candidate_languages == () and policy.work_locations == WorkLocations()
+    assert policy.extracts_facts is False
+    assert _policy(langs=LANGS).extracts_facts is True
+    assert _policy(cities=("Lisbon",)).extracts_facts is True
+    assert _policy(countries=("any",)).extracts_facts is True
+    assert _policy(mode="reject").extracts_facts is False
+
+
+def test_constants():
+    assert STRETCH_PENALTY == 1.0
+    assert (LOCATION_OK, LOCATION_MISMATCH, LOCATION_UNCLEAR) == ("ok", "mismatch", "unclear")
+    assert (LANGUAGE_OK, LANGUAGE_STRETCH, LANGUAGE_GAP) == ("ok", "stretch", "gap")
+    assert (CAUSE_TITLE, CAUSE_LOCATION, CAUSE_LANGUAGE, CAUSE_DEALBREAKER) == (
+        "title", "location", "language", "dealbreaker"
+    )
+
+
+def test_no_fit_without_facts_or_preferences():
+    assert _decide(None, _policy(cities=("Lisbon",))) is None
+    assert _decide(_facts("hybrid", "Lisbon"), _policy()) is None
+
+
+# --- location table ---------------------------------------------------------------------------------
+
+PT = ("portugal",)
+QUERY_PT = "role=Designer;term=Designer;market=Portugal;country=portugal|indeed"
+
+
+@pytest.mark.parametrize(
+    "mode,city,location,verified,query,cities,countries,verdict,reason",
+    [
+        # remote
+        ("remote", None, "Remote", False, None, (), ("any",), "ok", "remote_ok"),
+        ("remote", None, "Lisbon, Portugal", False, None, (), PT, "ok", "remote_ok"),
+        ("remote", None, "Remote", False, QUERY_PT, (), PT, "ok", "remote_ok"),
+        ("remote", None, "Portugal", False, None, ("Lisbon",), (), "mismatch", "remote_not_wanted"),
+        ("remote", None, "Munich, Germany", False, None, (), PT, "mismatch", "remote_country_outside"),
+        ("remote", "Munich", "Remote", False, None, (), PT, "mismatch", "remote_country_outside"),
+        ("remote", None, "Remote", False, None, (), PT, "unclear", "remote_country_unknown"),
+        # hybrid / onsite
+        ("hybrid", "Lisbon", "Lisbon, Portugal", False, None, (), PT, "mismatch", "onsite_not_wanted"),
+        ("onsite", None, "Porto", False, None, (), ("any",), "mismatch", "onsite_not_wanted"),
+        ("hybrid", "Porto", "Portugal", False, None, ("Lisbon", "Porto"), (), "ok", "city_ok"),
+        ("onsite", None, "Lisbon, Lisbon, Portugal", False, None, ("Lisbon",), (), "ok", "city_ok"),
+        ("hybrid", "Lisbon, Portugal", "Portugal", False, None, ("Lisbon",), (), "ok", "city_ok"),
+        ("onsite", None, "Munich, Bavaria, Germany", False, None, ("Lisbon",), (), "mismatch", "city_outside"),
+        ("hybrid", "Vienna", "Lisbon, Portugal", False, None, ("Lisbon",), (), "mismatch", "city_outside"),
+        ("hybrid", None, "Portugal", False, None, ("Lisbon",), (), "unclear", "city_unknown"),
+        ("onsite", "Remote", "Europe", False, None, ("Lisbon",), (), "unclear", "city_unknown"),
+        # unknown
+        ("unknown", None, "Remote", True, None, (), ("any",), "ok", "remote_ok"),
+        ("unknown", None, "Germany", True, None, ("Lisbon",), PT, "mismatch", "remote_country_outside"),
+        ("unknown", None, "Remote", True, None, ("Lisbon",), (), "mismatch", "remote_not_wanted"),
+        ("unknown", None, "Remote", True, None, (), PT, "unclear", "remote_country_unknown"),
+        ("unknown", None, "Lisbon, Portugal", False, None, ("Lisbon",), (), "ok", "unknown_city_ok"),
+        ("unknown", None, "Vienna, Austria", False, None, ("Lisbon",), PT, "unclear", "unknown_city_outside"),
+        ("unknown", None, "Remote", False, None, ("Lisbon",), PT, "unclear", "unknown_no_city"),
+        ("unknown", None, "", False, None, ("Lisbon",), (), "unclear", "unknown_no_city"),
+    ],
+)
+def test_location_table(mode, city, location, verified, query, cities, countries, verdict, reason):
+    fit = _decide(_facts(mode, city), _policy(cities, countries), location, verified, query)
+    assert (fit.location, fit.location_reason) == (verdict, reason)
+    assert fit.language is None and fit.language_checks == ()
+
+
+@pytest.mark.parametrize(
+    "office,location,listed",
+    [
+        ("Cracow", "Poland", "Kraków"),
+        ("Kraków", "Poland", "Krakow"),
+        ("München", "Germany", "Munich"),
+        (None, "München, Bayern, Deutschland", "Munich"),
+        (None, "Greater Lisbon Metropolitan Area", "Lisboa"),
+    ],
+)
+def test_city_aliases_fold_through_the_decision(office, location, listed):
+    fit = _decide(_facts("hybrid", office), _policy(cities=(listed,)), location)
+    assert (fit.location, fit.location_reason) == ("ok", "city_ok")
+
+
+@pytest.mark.parametrize(
+    "location,mode,reject,check",
+    [
+        ("Vienna, Austria", "check", False, True),
+        ("Vienna, Austria", "reject", True, False),
+        ("Lisbon, Portugal", "reject", False, False),
+    ],
+)
+def test_unclear_follows_unknown_mode(location, mode, reject, check):
+    fit = _decide(_facts("unknown"), _policy(cities=("Lisbon",), mode=mode), location)
+    assert (fit.reject, fit.check_location, fit.stretch) == (reject, check, False)
+
+
+def test_mismatch_rejects_in_both_modes():
+    for mode in ("check", "reject"):
+        fit = _decide(_facts("onsite"), _policy(cities=("Lisbon",), mode=mode), "Munich, Germany")
+        assert fit.reject is True and fit.check_location is False
+
+
+# --- languages ----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "required,verdict,checks",
+    [
+        ((), "ok", ()),
+        ((("en", "B2"),), "ok", (("en", "B2", "C1", "ok"),)),
+        ((("en", "C1"),), "ok", (("en", "C1", "C1", "ok"),)),
+        ((("de", "B2"),), "stretch", (("de", "B2", "B1", "stretch"),)),
+        ((("de", "C1"),), "gap", (("de", "C1", "B1", "gap"),)),
+        ((("fr", "B1"),), "gap", (("fr", "B1", None, "gap"),)),
+        ((("fr", None),), "gap", (("fr", None, None, "gap"),)),
+        ((("de", None),), "ok", (("de", None, "B1", "ok"),)),
+        ((("fr", "C2", False),), "ok", ()),
+        ((("es", "C2"),), "ok", (("es", "C2", "native", "ok"),)),
+        ((("es", "native"),), "ok", (("es", "native", "native", "ok"),)),
+        (
+            (("en", "B2"), ("de", "B2"), ("fr", "A1"), ("es", "C1")),
+            "gap",
+            (("en", "B2", "C1", "ok"), ("de", "B2", "B1", "stretch"), ("fr", "A1", None, "gap"),
+             ("es", "C1", "native", "ok")),
+        ),
+        ((("en", "C2"), ("de", "B2")), "stretch", (("en", "C2", "C1", "stretch"), ("de", "B2", "B1", "stretch"))),
+    ],
+)
+def test_language_verdicts(required, verdict, checks):
+    fit = _decide(_facts("remote", langs=required), _policy(langs=LANGS))
+    assert fit.language == verdict
+    assert fit.language_checks == tuple(LanguageCheck(*c) for c in checks)
+    assert fit.location is None and fit.location_reason is None
+    assert fit.reject is (verdict == "gap")
+    assert fit.stretch is (verdict == "stretch")
+    assert fit.check_location is False
+
+
+def test_native_vs_c2():
+    fit = _decide(_facts(langs=(("en", "native"),)), _policy(langs=(("en", "C2"),)))
+    assert fit.language == "stretch"
+
+
+def test_gap_and_failing_codes():
+    fit = _decide(
+        _facts(langs=(("en", "B2"), ("de", "B2"), ("fr", "A1"))), _policy(langs=LANGS)
+    )
+    assert fit.gap_codes == ("fr",)
+    assert fit.failing_codes == ("de", "fr")
+
+
+def test_both_preferences_decided_together():
+    fit = _decide(
+        _facts("hybrid", "Porto", (("de", "B2"),)), _policy(cities=("Porto",), langs=LANGS), "Porto, Portugal"
+    )
+    assert (fit.location, fit.language, fit.reject, fit.stretch) == ("ok", "stretch", False, True)
+
+
+# --- score effects ------------------------------------------------------------------------------------
+
+
+def _fit(location=None, language=None, reject=False, check=False, stretch=False):
+    return FitDecision(location, None, language, (), reject, check, stretch)
+
+
+def _score(raw, fit=None, policy=None, **kwargs):
+    flags = dict(hard_reject=False, bonus_flag=False, is_core_role=True, title_reason=None)
+    flags.update(kwargs)
+    return final_score(raw, policy=policy or _policy(cities=("Lisbon",)), fit=fit, **flags)
+
+
+def test_fit_none_changes_nothing():
+    policy = _policy(cities=("Lisbon",))
+    for raw in (1.0, 2.0, 5.55, 8.4, 9.0, 10.0):
+        for core in (True, False):
+            assert _score(raw, None, policy, is_core_role=core) == final_score(
+                raw, hard_reject=False, bonus_flag=False, is_core_role=core, title_reason=None, policy=policy
+            )
+    assert decide_wow(9.0, hard_reject=False, is_core_role=True, policy=policy, fit=None) is True
+
+
+def test_reject_caps_at_reject_cap():
+    assert _score(9.5, _fit(reject=True)) == REJECT_CAP
+    assert _score(1.5, _fit(reject=True)) == 1.5
+
+
+def test_stretch_penalty_floor_and_rounding():
+    assert _score(8.0, _fit(stretch=True)) == 7.0
+    assert _score(1.5, _fit(stretch=True)) == 1.0
+    assert _score(7.26, _fit(stretch=True)) == 6.3
+    assert _score(7.0, _fit(stretch=True), _policy(cities=("x",)), bonus_flag=True) == 6.0  # bonus off
+    bonus_policy = dataclasses.replace(_policy(cities=("x",)), bonus_enabled=True)
+    assert _score(7.0, _fit(stretch=True), bonus_policy, bonus_flag=True) == 7.5
+
+
+def test_stretch_and_check_never_wow_even_with_raw_10():
+    policy = _policy(cities=("Lisbon",))
+    for fit in (_fit(stretch=True), _fit(check=True)):
+        score = _score(10.0, fit, policy)
+        assert score == 8.4
+        assert decide_wow(score, hard_reject=False, is_core_role=True, policy=policy, fit=fit) is False
+        assert decide_wow(9.9, hard_reject=False, is_core_role=True, policy=policy, fit=fit) is False
+    assert decide_wow(9.9, hard_reject=False, is_core_role=True, policy=policy, fit=_fit(reject=True)) is False
+    assert decide_wow(9.9, hard_reject=False, is_core_role=True, policy=policy, fit=_fit("ok", "ok")) is True
+
+
+def test_fit_cap_follows_the_threshold_without_core_cap():
+    policy = _policy(cities=("Lisbon",), wow=8.25, digest=6.75, core_cap=None)
+    assert _score(9.0, _fit(check=True), policy, is_core_role=False) == 8.15
+    assert _score(9.0, None, policy, is_core_role=False) == 9.0
+
+
+def test_core_cap_and_fit_cap_lowest_wins():
+    policy = _policy(cities=("Lisbon",), core_cap=8.4)
+    assert _score(9.0, _fit(check=True), policy, is_core_role=False) == 8.4
+    assert _score(9.0, _fit(stretch=True), policy, is_core_role=False) == 8.0
+    assert _score(10.0, _fit(stretch=True), policy, is_core_role=False) == 8.4
+    low_core = _policy(cities=("Lisbon",), core_cap=7.9, wow=8.5)
+    assert _score(10.0, _fit(check=True), low_core, is_core_role=False) == 7.9
+
+
+def test_title_rule_and_model_reject_with_fit():
+    assert _score(9.0, _fit(stretch=True), title_reason="EXCLUDED: x") == 1.0
+    assert _score(9.0, _fit(reject=True), title_reason="EXCLUDED: x") == 2.0
+    assert _score(9.0, _fit(reject=True), hard_reject=True) == 2.0
+    assert _score(9.0, _fit(check=True), hard_reject=True) == 2.0
+
+
+# --- reject cause -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "hard,raw,title,fit,expected",
+    [
+        (False, 9.0, None, None, None),
+        (True, 9.0, None, None, "dealbreaker"),
+        (False, 2.0, None, None, "dealbreaker"),
+        (False, 2.1, None, None, None),
+        (False, 9.0, "EXCLUDED: x", None, "title"),
+        (True, 9.0, "EXCLUDED: x", FitDecision("mismatch", "city_outside", None, (), True, False, False), "title"),
+        (True, 9.0, None, FitDecision("mismatch", "city_outside", None, (), True, False, False), "location"),
+        (False, 9.0, None, FitDecision("unclear", "city_unknown", None, (), True, False, False), "location"),
+        (False, 9.0, None, FitDecision("mismatch", "city_outside", "gap", (), True, False, False), "location"),
+        (True, 9.0, None, FitDecision("ok", "city_ok", "gap", (), True, False, False), "language"),
+        (False, 9.0, None, FitDecision(None, None, "gap", (), True, False, False), "language"),
+        (False, 9.0, None, FitDecision(None, None, "stretch", (), False, False, True), None),
+        (False, 9.0, None, FitDecision("unclear", "city_unknown", None, (), False, True, False), None),
+        (True, 9.0, None, FitDecision("ok", "city_ok", "ok", (), False, False, False), "dealbreaker"),
+    ],
+)
+def test_reject_cause(hard, raw, title, fit, expected):
+    assert reject_cause(hard_reject=hard, raw=raw, title_reason=title, fit=fit) == expected
+
+
+def _job(**kwargs):
+    base = dict(dedup_hash="h", site="linkedin", job_url="u", title="T", company="C", location="L", description="D")
+    base.update(kwargs)
+    return JobPosting(**base)
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        (dict(eval_reject_cause="location", eval_work_mode="hybrid"), "location"),
+        (dict(eval_reject_cause="title"), "title"),
+        (dict(eval_work_mode="remote", eval_score=1.5, eval_raw_score=6.0, eval_hard_reject=False), None),
+        (dict(eval_hard_reject=True, eval_raw_score=8.0, eval_score=2.0), "dealbreaker"),
+        (dict(eval_hard_reject=False, eval_raw_score=1.5, eval_score=1.5), "dealbreaker"),
+        (dict(eval_hard_reject=False, eval_raw_score=8.0, eval_score=2.0), "title"),
+        (dict(eval_hard_reject=None, eval_raw_score=None, eval_score=2.0), "title"),
+        (dict(eval_hard_reject=False, eval_raw_score=8.0, eval_score=7.0), None),
+        (dict(), None),
+    ],
+)
+def test_stored_reject_cause(fields, expected):
+    assert stored_reject_cause(_job(**fields)) == expected
+
+
+# --- facts and columns --------------------------------------------------------------------------------
+
+
+def test_facts_from_result():
+    result = JobEvaluationResult.model_validate({
+        "score": 7, "summary": "A short summary here.", "reasoning": "r",
+        "office_city": "Lisbon",
+        "required_languages": [{"code": "English", "level": "C1", "quote": "fluent English"},
+                               {"code": "de", "level": None, "required": False}],
+    })
+    facts = facts_from_result(result)
+    assert facts == JobFacts(
+        "unknown", "Lisbon",
+        (RequiredLanguage("en", "C1", True, "fluent English"), RequiredLanguage("de", None, False, "")),
+    )
+
+
+def test_facts_from_job():
+    assert facts_from_job(_job()) is None
+    job = _job(
+        eval_work_mode="hybrid", eval_office_city="Porto",
+        eval_required_languages=[{"code": "en", "level": "B2", "required": True, "quote": "q"}, "junk",
+                                 {"code": "Klingon"}, {"code": "es", "level": "native"}],
+    )
+    assert facts_from_job(job) == JobFacts(
+        "hybrid", "Porto", (RequiredLanguage("en", "B2", True, "q"), RequiredLanguage("es", "native", True, ""))
+    )
+    damaged = _job(eval_work_mode="sideways", eval_required_languages="not a list")
+    assert facts_from_job(damaged) == JobFacts("unknown", None, ())
+
+
+def test_fit_columns():
+    assert fit_columns(None) == {
+        "eval_location_verdict": None, "eval_location_reason": None, "eval_language_verdict": None,
+        "eval_language_checks": None,
+    }
+    fit = _decide(
+        _facts("hybrid", "Porto", (("de", "B2"),)), _policy(cities=("Porto",), langs=LANGS), "Porto, Portugal"
+    )
+    columns = fit_columns(fit)
+    assert columns == {
+        "eval_location_verdict": "ok", "eval_location_reason": "city_ok", "eval_language_verdict": "stretch",
+        "eval_language_checks": [{"code": "de", "need": "B2", "have": "B1", "verdict": "stretch"}],
+    }
+    json.dumps(columns)
+    location_only = fit_columns(_decide(_facts("remote"), _policy(countries=("any",)), "Remote"))
+    assert location_only["eval_language_verdict"] is None and location_only["eval_language_checks"] is None

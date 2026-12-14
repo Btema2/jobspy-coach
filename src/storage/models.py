@@ -57,6 +57,15 @@ class JobPosting:
     eval_is_core_role: Optional[bool] = None
     eval_bonus_flag: Optional[bool] = None
     eval_hard_reject: Optional[bool] = None
+    # Facts the model extracted in fact mode (None work mode: no facts) and the verdicts code derived.
+    eval_work_mode: Optional[str] = None  # remote | hybrid | onsite | unknown
+    eval_office_city: Optional[str] = None
+    eval_required_languages: List[dict] = field(default_factory=list)  # [{code, level, required, quote}]
+    eval_location_verdict: Optional[str] = None  # ok | mismatch | unclear
+    eval_location_reason: Optional[str] = None  # see scoring.LOCATION_REASONS
+    eval_language_verdict: Optional[str] = None  # ok | stretch | gap
+    eval_language_checks: List[dict] = field(default_factory=list)  # [{code, need, have, verdict}]
+    eval_reject_cause: Optional[str] = None  # title | location | language | dealbreaker
 
     # Provenance
     source_query: Optional[str] = None
