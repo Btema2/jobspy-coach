@@ -261,6 +261,7 @@ With either preference set, the model only extracts facts from each posting (wor
 - **Languages**, per required language: `ok` (your level is at least the required one, or no level is stated), `stretch` (one level below) or `gap` (two or more levels below, or a language you do not list). "Nice to have" languages do not count.
 - **Score**: a location `mismatch`, a language `gap`, or `unclear` with `unknown: reject` is a hard reject (score capped at 2.0); `unclear` with `unknown: check` caps the score just below the WOW threshold (digest at most; the alert line says `(check)`); a `stretch` takes 1.0 off the score (never below 1.0) and rules out a WOW alert. When several caps apply (with the non-core cap) the lowest wins.
 - If the model's answer reports no work mode at all, nothing is decided for that job: it is never rejected for it, but it stays below the WOW threshold (the alert line says `work mode not reported (check)`).
+- **Places**: the city is the office city the posting names, else the city of the job's location; the country is the one the location names, else the city's country from a small built-in table of European cities, else the market of the search that found the job. City names are compared without case and accents and through that table's aliases (`Lisboa` = `Lisbon`, `München` = `Munich`; `… Metropolitan Area` and province words are ignored); a city outside the table compares by its name. A city in the table never matches a job whose location names another country (`London, Ontario, Canada` is not London), and the US form `City, ST` with a US state code counts as the USA (`Dublin, OH` is not Ireland). Known limits: Canadian province codes are not read (`London, ON` names no country, so it can match London), and a country code that is also a US state code (`DE`, `IN`, `CA`) reads as the USA.
 - With both preferences empty nothing changes: the model judges location and languages from the persona and the dealbreakers, as before.
 
 Alerts and digest items of these jobs get one line for the place (`📍 Hybrid · Lisbon — in your cities`) and one for up to 3 required languages, worst first (`🗣 German C1 required · you B1 (gap)`), in the language of the alerts. `/rejected` groups the hard rejects of the last 7 days by cause (location, language, a dealbreaker found by the model, a title rule) with the total and up to 5 examples each.
@@ -505,6 +506,9 @@ jobspy-coach cleanup-empty
 4. Restart the daemon.
 
 Until `rehash` has run, re-scraped postings can hash differently from the stored rows, so they may be re-evaluated and re-alerted.
+
+#### Upgrading to languages and work locations
+The database and the stored profile are upgraded on the next start (no manual step); with both preferences empty nothing changes. To use them, set `/languages` and `/locations` (or describe them in a message), then press **Re-score**. Location and language are decided only for jobs evaluated after a preference is set: older jobs have no stored facts, so a re-score re-buckets them by thresholds and title rules only (`no facts`). The first re-score after the upgrade also stores the reject cause of older rejected jobs (`explanations updated`), so `/rejected` can group them.
 
 ### 2. `stats`
 Displays a colorized terminal table detailing total jobs discovered, pre-filter dismissals, LLM evaluations, failed calls, instant alerts, digests sent, and pending digest candidates.
