@@ -44,11 +44,14 @@ from src.bot.interview import (
     InterviewState,
     Step,
     TurnReply,
+    add_note,
     apply_turn,
     needs_turn_call,
     new_state,
     next_step,
     peek_step,
+    question_for,
+    reask_step,
     store_answer,
 )
 from src.bot.privacy import CONSENT_NOTICE, CONSENT_VERSION, mask_all, mask_personal_data
@@ -144,7 +147,7 @@ CV_STALE_REPLY = "This choice is no longer active; send the file again."
 CV_SEND_BUTTON = "Send"
 CV_CANCEL_BUTTON = "Cancel"
 CV_KEPT_NOTE = "Your CV is kept; Retry reads it again. You can answer the questions meanwhile."
-CV_FACTS_NOTE = "From your CV I noted: {topics}."
+CV_FACTS_NOTE = "From your CV I noted: {topics}. I will check each with you."
 CV_NO_FACTS_NOTE = "Your CV did not answer any question; the questions follow."
 # TOO_LONG_ANSWER_REPLY, CANCEL_WORD_REPLY and TURN_UNCHECKED_NOTE come from ``src.bot.interview``.
 DRAFT_READY_REPLY = "The draft is ready; send changes after confirming."
@@ -152,8 +155,9 @@ DRAFT_KEPT_NOTE = "Your answers are kept; Retry drafts again."
 REASK_NOTE = "Please answer this question again; Draft now drafts without it."
 INTERVIEW_INTRO = (
     "Let's set up your search. I will ask 6 to 8 short questions; it takes a few minutes. "
-    "You can send a CV (PDF), a .txt / .md file or pasted text at any point: one answer can cover several "
-    "questions. Your answers are kept at most 24 hours. Nothing changes until you confirm the draft I show you.\n"
+    "You can send a CV (PDF), a .txt / .md file or pasted text at any point. When an answer or your CV already "
+    "says something about a later question, I show what I noted so you can confirm or correct it. "
+    "Your answers are kept at most 24 hours. Nothing changes until you confirm the draft I show you.\n"
     "Draft now: draft the profile from what you have said so far. "
     "Step-by-step questions instead: switch to fixed questions without the language model. "
     "Cancel: stop the interview."
@@ -1372,6 +1376,7 @@ class ConversationService:
         reply: Optional[str] = None
         step: Optional[Step] = None
         wants_turn = False
+        asked = ""
         with self._state_lock:
             if self._stale(work):
                 return
@@ -1389,6 +1394,7 @@ class ConversationService:
                 late = buffer.slot in SLOTS and buffer.slot != state.current
                 masked = mask_all(text)
                 wants_turn = not late and self._interview_llm is not None and needs_turn_call(state, slot, masked)
+                asked = question_for(state, slot)  # as it was asked (a confirm step shows its notes)
                 result = store_answer(state, slot, masked, now=now)
                 if result == ANSWER_CANCEL:
                     reply = CANCEL_WORD_REPLY
@@ -1414,16 +1420,17 @@ class ConversationService:
                 self._send(chat_id, _reply(reply))
             return
         if wants_turn:
-            self._interview_turn(work, nonce, state, slot, masked, request_id)
+            self._interview_turn(work, nonce, state, slot, masked, request_id, asked)
         elif step is not None:
             self._post_step(work, nonce, step, [], request_id)
 
     def _interview_turn(
-        self, work: _Work, nonce: str, state: InterviewState, slot: str, masked: str, request_id: str
+        self, work: _Work, nonce: str, state: InterviewState, slot: str, masked: str, request_id: str,
+        asked: str,
     ) -> None:
         """The turn call (no lock held), then section 2: a compare-and-set write of its result."""
         try:
-            turn: Optional[TurnReply] = self._interview_llm.turn(state, slot, masked, request_id)
+            turn: Optional[TurnReply] = self._interview_llm.turn(state, slot, masked, request_id, question=asked)
         except StopRequested:
             return
         with self._state_lock:
@@ -1500,7 +1507,10 @@ class ConversationService:
         snapshot = self._wprofiles.read_snapshot()
         if self._stale(work):
             return
-        logger.info("interview draft %s: %d chars of facts", request_id, sum(len(v) for v in state.facts.values()))
+        logger.info(
+            "interview draft %s: %d chars of facts, %d of notes", request_id,
+            sum(len(v) for v in state.facts.values()), sum(len(v) for v in state.notes.values()),
+        )
         self._send(chat_id, _reply(WORKING_REPLY))
         timer = threading.Timer(PROGRESS_NOTE_SECONDS, self._progress_note, args=(work,))
         timer.daemon = True
@@ -1546,7 +1556,7 @@ class ConversationService:
     ) -> None:
         """Keep the interview: the reason with ``Retry`` / ``Draft now`` (only when a slot is asked again) /
         ``Step-by-step questions instead``; a slot named by the failing operation is set back to ``empty`` and
-        its question is asked again (its old facts are dropped: the new answer replaces them). The re-asked
+        its question is asked again (its old facts and notes are dropped: the new answer replaces them). The re-asked
         question does not count against the question cap (``asked_count`` is unchanged), so it is asked even
         after the cap and the interview still ends at the cap: after its answer the draft runs again when no
         other question may be asked."""
@@ -1559,6 +1569,7 @@ class ConversationService:
             if slot is not None:
                 current.status[slot] = "empty"
                 current.facts.pop(slot, None)
+                current.notes.pop(slot, None)
                 if slot in current.followed_up:
                     current.followed_up.remove(slot)
                 if current.followup_slot is not None:
@@ -1694,16 +1705,16 @@ class ConversationService:
             current = self._same_interview(work, nonce)
             if current is None:
                 return  # cancelled or replaced while the model answered: dropped silently (the CV too)
-            filled, cut = self._store_cv_facts(current, reply, cv.caption)
-            open_question = current.current is not None and current.status.get(current.current) == "empty"
-            if open_question:  # the question asked before the CV is still unanswered: ask it again, uncounted
-                step = Step("question", current.current, QUESTIONS[current.current])
-            elif current.current is None or current.status.get(current.current) != "partial":
+            noted, cut = self._store_cv_facts(current, reply, cv.caption)
+            # The question asked before the CV is still unanswered: ask it again, uncounted (as its confirm step
+            # when the CV noted something for it).
+            step = reask_step(current)
+            if step is None and (current.current is None or current.status.get(current.current) != "partial"):
                 step = next_step(current)  # exactly once per step, under the lock
             self._wconv.set_state(chat_id, STATE_INTERVIEW, current.to_json(), self._clock())
             self._context_chats.add(chat_id)
-        logger.info("interview extract %s: %d topics, %d facts cut", request_id, len(filled), cut)
-        topics = ", ".join(slot for slot in SLOTS if slot in filled)
+        logger.info("interview extract %s: %d topics, %d facts cut", request_id, len(noted), cut)
+        topics = ", ".join(slot for slot in SLOTS if slot in noted)
         note = CV_FACTS_NOTE.format(topics=topics) if topics else CV_NO_FACTS_NOTE
         if step is None:
             if not self._stale(work):
@@ -1714,43 +1725,37 @@ class ConversationService:
     def _store_cv_facts(
         self, state: InterviewState, reply: ExtractReply, caption: Optional[str]
     ) -> Tuple[List[str], int]:
-        """Under ``_state_lock``: append the masked extract facts (and the masked caption, as an extra answer to the
-        current question) like answers. A slot keeps its existing facts; a CV fact is cut to the room left under
-        ``MAX_SLOT_FACTS_CHARS``. Slots that now have facts and are ``empty`` become ``filled``. Returns the filled
-        slots and how many facts were cut."""
+        """Under ``_state_lock``: add the masked extract facts as notes (``add_note``: cut to the room left under
+        ``MAX_SLOT_NOTES_CHARS``; an ``empty`` slot becomes ``noted`` and later gets its confirm step, so nothing a
+        CV says is taken without the user seeing it) and the masked caption as an extra answer to the current
+        question (the user's own words, cut to the room left under ``MAX_SLOT_FACTS_CHARS``, status unchanged).
+        Returns the slots that became ``noted`` and how many texts were cut."""
         cut = 0
         stored = False
-
-        def append(slot: str, text: str) -> None:
-            nonlocal cut, stored
-            text = mask_all(text).strip()
-            if not text:
-                return
-            existing = state.facts.get(slot, "")
+        caption_slot = state.current or peek_step(state).slot or SLOTS[0]
+        noted: List[str] = []
+        for slot in SLOTS:
+            if slot not in reply.facts:
+                continue
+            was_empty = state.status[slot] == "empty"
+            added, was_cut = add_note(state, slot, mask_all(reply.facts[slot]))
+            cut += int(was_cut)
+            stored = stored or added
+            if added and was_empty:
+                noted.append(slot)
+        text = mask_all(caption).strip() if caption else ""
+        if text:
+            existing = state.facts.get(caption_slot, "")
             room = MAX_SLOT_FACTS_CHARS - len(existing) - (1 if existing else 0)
             if len(text) > room:
                 cut += 1
                 text = text[:max(0, room)].rstrip()
-            if not text:
-                return
-            state.facts[slot] = f"{existing}\n{text}" if existing else text
-            stored = True
-
-        caption_slot = state.current or peek_step(state).slot or SLOTS[0]
-        for slot in SLOTS:
-            if slot in reply.facts:
-                append(slot, reply.facts[slot])
-        if caption:
-            append(caption_slot, caption)
-        filled: List[str] = []
-        for slot in SLOTS:
-            if (slot in reply.facts or slot in reply.covers) and state.facts.get(slot) \
-                    and state.status[slot] == "empty":
-                state.status[slot] = "filled"
-                filled.append(slot)
+            if text:
+                state.facts[caption_slot] = f"{existing}\n{text}" if existing else text
+                stored = True
         if stored and state.created_at is None:
             state.created_at = float(self._clock())
-        return filled, cut
+        return noted, cut
 
     def _cv_failed(self, work: _Work, nonce: str, cv: _Cv, reason: str, *, retry: bool) -> None:
         """Keep the interview and (for Retry) the CV: the reason with ``Retry`` / ``Step-by-step questions
