@@ -421,8 +421,13 @@ def test_facts_missing_fit():
         fit = facts_missing_fit(_policy(cities=("Lisbon",), mode=mode, langs=LANGS))
         assert fit == FitDecision(LOCATION_UNCLEAR, REASON_FACTS_MISSING, None, (), False, True, False)
         assert fit.location_rejects is False
+    # with only languages set there is no location verdict, but the reason still marks the missing facts
     only_languages = facts_missing_fit(_policy(langs=LANGS))
-    assert only_languages == FitDecision(None, None, None, (), False, True, False)
+    assert only_languages == FitDecision(None, REASON_FACTS_MISSING, None, (), False, True, False)
+    assert fit_columns(only_languages) == {
+        "eval_location_verdict": None, "eval_location_reason": REASON_FACTS_MISSING,
+        "eval_language_verdict": None, "eval_language_checks": None,
+    }
     policy = _policy(cities=("Lisbon",), mode="reject", core_cap=None)
     fit = facts_missing_fit(policy)
     assert final_score(9.5, hard_reject=False, bonus_flag=False, is_core_role=True, title_reason=None,
@@ -430,6 +435,24 @@ def test_facts_missing_fit():
     assert not decide_wow(8.4, hard_reject=False, is_core_role=True, policy=policy, fit=fit)
     assert reject_cause(hard_reject=False, raw=9.5, title_reason=None, fit=fit) is None
     assert reject_cause(hard_reject=True, raw=9.5, title_reason=None, fit=fit) == CAUSE_DEALBREAKER
+
+
+def test_stored_fit():
+    from src.evaluator.scoring import REASON_FACTS_MISSING, facts_missing_fit, stored_fit
+
+    located = _policy(cities=("Lisbon",), mode="reject", langs=LANGS)
+    with_facts = _job(eval_work_mode="hybrid", eval_office_city="Porto", eval_required_languages=[],
+                      location="Porto, Portugal")
+    assert stored_fit(with_facts, located) == _decide(_facts("hybrid", "Porto"), located, "Porto, Portugal")
+    # a fact-mode answer that reported no work mode: no facts, the reason marks it; it stays below WOW
+    missing = _job(eval_location_verdict="unclear", eval_location_reason=REASON_FACTS_MISSING)
+    assert stored_fit(missing, located) == facts_missing_fit(located)
+    languages_only = _policy(langs=LANGS)
+    assert stored_fit(missing, languages_only) == FitDecision(None, REASON_FACTS_MISSING, None, (), False, True, False)
+    assert stored_fit(_job(eval_location_reason=REASON_FACTS_MISSING), located) == facts_missing_fit(located)
+    assert stored_fit(missing, _policy()) is None  # both preferences cleared: no fit, as for any row
+    assert stored_fit(_job(), located) is None  # an older row without facts
+    assert stored_fit(with_facts, _policy()) is None
 
 
 def test_facts_from_job():

@@ -252,20 +252,40 @@ def decide_fit(
 
 def facts_missing_fit(policy: ScoringPolicy) -> Optional[FitDecision]:
     """The fit of a fact-mode answer that reported no work mode: no facts, so nothing is decided and nothing is
-    rejected for location or language (whatever ``unknown_mode`` says); the location (when a work-location
-    preference is set) is ``unclear`` / ``facts_missing``, there is no language verdict, and ``check_location``
-    keeps the job below WOW. None outside fact mode."""
+    rejected for location or language (whatever ``unknown_mode`` says); the location is ``unclear`` when a
+    work-location preference is set (else None), the reason is always ``facts_missing`` (stored, so a re-score
+    knows the row, ``stored_fit``), there is no language verdict, and ``check_location`` keeps the job below
+    WOW. None outside fact mode."""
     if not policy.extracts_facts:
         return None
     located = policy.work_locations.is_set
     return FitDecision(
         location=LOCATION_UNCLEAR if located else None,
-        location_reason=REASON_FACTS_MISSING if located else None,
+        location_reason=REASON_FACTS_MISSING,
         language=None,
         language_checks=(),
         reject=False,
         check_location=True,
         stretch=False,
+    )
+
+
+def stored_fit(job: Any, policy: ScoringPolicy) -> Optional[FitDecision]:
+    """The fit of a stored row under ``policy`` (re-scoring, no LLM call): decided from its stored facts; a
+    row whose fact-mode answer reported no work mode (no facts, stored location reason ``facts_missing``)
+    gets ``facts_missing_fit`` again, so it stays below WOW while a preference is set and its verdict follows
+    the current preferences; None for every other row without facts and when no preference is set."""
+    facts = facts_from_job(job)
+    if facts is None:
+        if getattr(job, "eval_location_reason", None) == REASON_FACTS_MISSING:
+            return facts_missing_fit(policy)
+        return None
+    return decide_fit(
+        facts,
+        location=getattr(job, "location", None),
+        remote_verified=getattr(job, "remote_status", None) == "verified",
+        source_query=getattr(job, "source_query", None),
+        policy=policy,
     )
 
 

@@ -859,6 +859,18 @@ def test_an_answer_without_facts_shows_its_location_line():
     assert "\n   📍 Формат роботи не вказано · Munich — формат роботи не визначено (перевірте)\n" in chunk
 
 
+def test_an_answer_without_facts_under_languages_only_shows_no_fit_line():
+    """Only languages set: the reason marks the missing facts, but there is no location verdict to show."""
+    job = _fit_job(eval_work_mode=None, eval_office_city=None, eval_location_verdict=None,
+                   eval_location_reason="facts_missing")
+    bare = _fit_job(eval_work_mode=None, eval_office_city=None, eval_location_verdict=None,
+                    eval_location_reason=None)
+    for lang in ("en", "uk"):
+        assert format_wow_alert(job, lang=lang) == format_wow_alert(bare, lang=lang)
+        assert format_digest_chunks([job], "1.1", lang=lang) == format_digest_chunks([bare], "1.1", lang=lang)
+        assert format_wow_alert(job, lang=lang)[0].count("📍") == 1  # the location line of the template only
+
+
 def test_digest_with_fit_lines_still_chunks_within_the_limit():
     jobs = [
         _fit_job(

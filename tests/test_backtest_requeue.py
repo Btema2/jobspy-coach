@@ -473,17 +473,60 @@ def test_rebucket_counts_rows_without_facts_and_still_rebuckets_them(db):
     assert rebucket_evaluated(db, _policy(), dry_run=True).no_facts == 0  # no preference: nothing to re-decide
 
 
-def test_rebucket_treats_a_row_whose_answer_had_no_facts_as_a_row_without_facts(db):
-    """Evaluated in fact mode, but the answer reported no work mode: no facts were stored, so a re-score
-    counts it in ``no_facts`` and re-buckets it by thresholds and title rules only, like an older row."""
+def test_rebucket_keeps_a_row_whose_answer_had_no_facts_below_wow(db):
+    """Evaluated in fact mode, but the answer reported no work mode: no facts were stored, only the reason
+    ``facts_missing``. A re-score cannot re-decide it (counted in ``no_facts``), but it keeps the cap below
+    WOW while a preference is set; a re-score under the same policy changes nothing."""
     job_id = _evaluated(db, 1, raw=9.5, score=8.4)
     _set(db, job_id, eval_location_verdict="unclear", eval_location_reason="facts_missing")
 
     result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",), mode="reject"))
     assert (result.checked, result.no_facts) == (1, 1)
+    assert (result.changed, result.details_updated, result.to_digest, result.to_dismissed) == (0, 0, 0, 0)
+    assert result.samples == ()
     row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_is_wow) == (8.4, "pending", False)
     assert row.eval_work_mode is None and row.eval_reject_cause is None
-    assert row.notification_status == "pending" and not row.eval_is_wow
+    assert (row.eval_location_verdict, row.eval_location_reason) == ("unclear", "facts_missing")
+
+
+def test_rebucket_of_a_row_without_facts_follows_the_current_preferences(db):
+    job_id = _evaluated(db, 1, raw=9.5, score=8.4)
+    _set(db, job_id, eval_location_verdict="unclear", eval_location_reason="facts_missing")
+
+    # only languages now: no location verdict, the reason stays, the job stays below WOW
+    result = rebucket_evaluated(db, _fit_policy(languages=(("en", "C1"),)))
+    assert (result.changed, result.details_updated) == (0, 1)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status) == (8.4, "pending")
+    assert (row.eval_location_verdict, row.eval_location_reason) == (None, "facts_missing")
+
+    # work locations again: the verdict comes back, still nothing moves
+    result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",)))
+    assert (result.changed, result.details_updated) == (0, 1)
+    assert (_row(db, job_id).eval_location_verdict, _row(db, job_id).eval_location_reason) == (
+        "unclear", "facts_missing")
+
+    # both preferences cleared: no fit at all, as for any row without facts
+    result = rebucket_evaluated(db, _policy())
+    assert (result.changed, result.to_digest, result.no_facts) == (1, 1, 0)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status) == (9.5, "pending")
+    assert (row.eval_location_verdict, row.eval_location_reason) == (None, None)
+
+
+def test_rebucket_keeps_a_languages_only_row_without_facts_below_wow(db):
+    job_id = _evaluated(db, 1, raw=9.5, score=8.4)
+    _set(db, job_id, eval_location_reason="facts_missing")  # languages only: no location verdict
+
+    policy = _fit_policy(languages=(("en", "C1"), ("de", "B1")))
+    result = rebucket_evaluated(db, policy)
+    assert (result.checked, result.no_facts, result.changed, result.details_updated) == (1, 1, 0, 0)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_is_wow) == (8.4, "pending", False)
+    assert (row.eval_location_verdict, row.eval_location_reason, row.eval_language_verdict) == (
+        None, "facts_missing", None)
+    assert rebucket_evaluated(db, policy).changed == 0
 
 
 def test_rebucket_writes_the_reject_cause_of_older_rows(db):

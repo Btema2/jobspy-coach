@@ -1074,7 +1074,9 @@ def test_fact_mode_answer_without_facts_and_only_languages_set():
     result = _evaluate(LANGUAGES, make_job(location="Remote"), score=10.0, is_core_role=True,
                        required_languages=[{"code": "de", "level": "C2"}])
     assert result.score == 8.4  # never WOW, never a language gap from a list the answer did not mark as facts
-    assert result.location_verdict is None and result.location_reason is None
+    # no location verdict without a work-location preference, but the reason marks the missing facts, so a
+    # re-score keeps the job below WOW
+    assert result.location_verdict is None and result.location_reason == "facts_missing"
     assert result.language_verdict is None and result.reject_cause is None
     assert result.work_mode is None and result.required_languages == []
     assert result.fit.check_location is True and result.fit.reject is False

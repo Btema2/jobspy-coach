@@ -5,11 +5,11 @@ from typing import Any, Dict, List, Sequence, Tuple
 
 from src.evaluator.scoring import (
     ScoringPolicy,
-    decide_fit,
     facts_from_job,
     final_score,
     fit_columns,
     reject_cause,
+    stored_fit,
 )
 from src.filters.pre_filter import pre_filter_job
 from src.filters.rules import CompiledRule, match_title
@@ -80,7 +80,9 @@ def rebucket_evaluated(
     the digest (no instant alert is ever sent from here). Rows without the stored fields are skipped, and rows
     older than ``max_age_days`` are only counted (``too_old``): a revived one would expire at the next digest.
     Rows without stored facts are still re-bucketed (thresholds, title rules); while a preference is set they
-    are counted as ``no_facts``, because their location and language cannot be re-decided.
+    are counted as ``no_facts``, because their location and language cannot be re-decided. A row whose
+    fact-mode answer reported no work mode (reason ``facts_missing``) keeps its cap below WOW while a
+    preference is set (``stored_fit``).
 
     ``changed``, ``to_digest``, ``to_dismissed`` and ``samples`` cover only rows whose score or status changed;
     a row whose only change is its verdicts or reject cause (e.g. the first re-score after an upgrade) is
@@ -100,16 +102,9 @@ def rebucket_evaluated(
             continue
         hit = match_title(job.title, policy.rules)
         title_reason = hit.reason if hit else None
-        facts = facts_from_job(job)
-        if facts is None and policy.extracts_facts:
+        if policy.extracts_facts and facts_from_job(job) is None:
             no_facts += 1
-        fit = decide_fit(
-            facts,
-            location=job.location,
-            remote_verified=job.remote_status == "verified",
-            source_query=job.source_query,
-            policy=policy,
-        )
+        fit = stored_fit(job, policy)  # a row whose answer reported no work mode stays below WOW
         score = final_score(
             job.eval_raw_score,
             hard_reject=job.eval_hard_reject,

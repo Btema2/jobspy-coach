@@ -183,3 +183,23 @@ def test_an_answer_without_facts_stores_none_and_is_never_rejected(tmp_path, unk
             "SELECT eval_work_mode, eval_office_city, eval_required_languages FROM jobs WHERE id = ?", (silent,)
         ).fetchone()
     assert tuple(raw) == (None, None, None)
+
+
+def test_an_answer_without_facts_under_languages_only_is_marked_and_stays_below_wow(tmp_path):
+    """Only languages set: no location verdict, but the stored reason marks the missing facts, so a later
+    re-score under the same profile keeps the job below WOW instead of releasing it."""
+    from src.profile.requeue import rebucket_evaluated
+
+    daemon = _daemon(tmp_path, candidate_languages=(CandidateLanguage("en", "C1"),))
+    silent = _save(daemon, 1, "Silent Designer", "Munich, Germany")
+
+    assert daemon.evaluate_unprocessed().as_tuple() == (1, 0)
+    row = daemon.db.get_job_by_id(silent)
+    assert row.eval_score == 8.4 and row.notification_status == "pending" and not row.eval_is_wow
+    assert (row.eval_location_verdict, row.eval_location_reason) == (None, "facts_missing")
+    assert row.eval_language_verdict is None and row.eval_reject_cause is None
+
+    profile, _ = daemon.current_profile(alert=False)
+    result = rebucket_evaluated(daemon.db, profile.scoring)
+    assert (result.changed, result.details_updated, result.to_digest) == (0, 0, 0)
+    assert daemon.db.get_job_by_id(silent).eval_score == 8.4
