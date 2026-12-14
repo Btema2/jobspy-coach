@@ -387,3 +387,21 @@ def test_fit_columns():
     json.dumps(columns)
     location_only = fit_columns(_decide(_facts("remote"), _policy(countries=("any",)), "Remote"))
     assert location_only["eval_language_verdict"] is None and location_only["eval_language_checks"] is None
+
+
+@pytest.mark.parametrize(
+    "first",
+    ["src.profile.preferences", "src.evaluator.schemas", "src.evaluator.scoring", "src.evaluator.rubric",
+     "src.profile.snapshot", "src.evaluator.places"],
+)
+def test_no_import_cycle_whatever_is_imported_first(first):
+    """``preferences`` imports ``src.evaluator.places`` (running the evaluator package), and the evaluator
+    modules use ``preferences``: a fresh interpreter must import them in any order."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    code = f"import {first}; import src.evaluator.scoring, src.evaluator.rubric, src.profile.compiler"
+    done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-500:]
