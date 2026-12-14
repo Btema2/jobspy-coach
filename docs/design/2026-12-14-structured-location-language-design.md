@@ -112,8 +112,8 @@ class WorkLocations:
 - `fold_place(text)`: case-folded, diacritics removed (NFKD plus `ł→l ø→o đ→d ß→ss æ→ae œ→oe ı→i`), parentheticals
   removed, whitespace collapsed.
 - A small generic alias table `CITIES: Dict[str, Tuple[str, Tuple[str, ...]]]` (canonical English name -> (country
-  key, aliases)), about 25 European cities, e.g. Warsaw (Warszawa), Kraków (Krakow, Cracow), Wrocław (Wroclaw),
-  Gdańsk, Poznań, Łódź (Lodz), Kyiv (Kiev), Lviv, Prague (Praha), Vienna (Wien), Munich (München, Muenchen),
+  key, aliases)), 32 European capitals and large cities, e.g. Kraków (Krakow, Cracow), Wrocław (Wroclaw),
+  Gdańsk, Łódź (Lodz), Kyiv (Kiev), Lviv, Prague (Praha), Vienna (Wien), Munich (München, Muenchen),
   Cologne (Köln), Frankfurt (Frankfurt am Main), Zurich (Zürich), Geneva (Genève, Genf), Brussels (Bruxelles,
   Brussel), The Hague (Den Haag), Lisbon (Lisboa), Porto (Oporto), Rome (Roma), Milan (Milano), Copenhagen
   (København), Bucharest (București), Athens. Country keys are `KNOWN_COUNTRIES` values.
@@ -282,8 +282,28 @@ Found while implementing:
     defaults to `check`. A failing `set_work_locations` / `set_candidate_languages` in an interview draft re-asks
     the markets / languages question.
 18. City table: 32 generic European cities (a few without aliases, so `job_country` can find a country from the
-    city); a lone province segment (`"woj. mazowieckie"`) is never a city; `job_country` also reads a parenthetical
+    city); a lone province segment (`"woj. pomorskie"`) is never a city; `job_country` also reads a parenthetical
     (`"Remote (Portugal)"`).
 19. A language item without a stated level has its own template (`German required, level not stated · you B1
     (ok)`); a parse error of `/languages` / `/locations` answers `Not applied: <reason>` like other validation
     replies; `/profile` shows `(unset)` for an empty preference.
+
+Found in the branch review:
+
+20. **Missing extraction.** A fact-mode answer without `work_mode` (a fallback model that ignored instruction 7)
+    stores no facts and gets location verdict `unclear` with reason `facts_missing` (when work locations are set):
+    capped below WOW and marked check, never rejected, whatever `unknown_mode` says; no language verdict. With only
+    languages set it is capped below WOW too. Before, it was stored as a real `unknown` with no languages, so
+    `unknown_mode: reject` rejected good jobs and every language check passed. A re-score treats such a row as a
+    row without facts.
+21. **Country-aware city matching.** A listed city in the table does not match a job whose location names another
+    country (`London, Ontario, Canada` is not London), and python-jobspy's US form `City, ST` with a real US state
+    code (50 states and DC) is read as the USA (`Dublin, OH` is not Ireland; `Remote, EU` stays unknown).
+22. **Translator limits.** Duplicate or over-limit languages, cities and countries are reported by the
+    translator (so an interview draft asks the question again) instead of failing validation later; the
+    translator schema accepts lists up to twice the profile limits so those checks are reachable.
+23. **Alert place.** The place shown is the city the decision read (the office city read like a location, else the
+    job city, else the country), never a remote word from the office city.
+
+Known limits: Canadian province codes are not read (`London, ON` names no country, so the city table reads it as
+London in the UK); `City, DE` / `IN` / `CA` is read as a US state, as python-jobspy itself does.
