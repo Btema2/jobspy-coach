@@ -14,7 +14,7 @@ from src.scheduler.daemon import (
     DaemonService,
     EvalSummary,
 )
-from src.scraper.outcome import STATUS_EMPTY, STATUS_FAILED, STATUS_OK, ScrapeOutcome
+from src.scraper.outcome import STATUS_FAILED, STATUS_OK, ScrapeOutcome
 from tests.test_daemon_report import FakeScraper, _digest_daemon, _make, _pending_for_digest, _posting, _q
 
 FAILED_LI = ScrapeOutcome(postings=[], rows=0, status=STATUS_FAILED, error="HTTP 429 from guest api")

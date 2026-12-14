@@ -48,7 +48,7 @@ _UK: Dict[str, str] = {
     "quiet_header": "🌙 <b>Тихий день | {date}</b>\nЖодна вакансія не досягла {threshold} {period}.",
     "quiet_header_sent": (
         "🌙 <b>Нових вакансій для дайджесту немає | {date}</b>\n"
-        "Вже надіслано {period}: {count} (WOW-сповіщення або /digest)."
+        "Вже надіслано {period}: {count} (WOW-сповіщення або дайджести)."
     ),
     "period_since": "з {since}",
     "period_day": "за останні 24 год",
@@ -161,7 +161,7 @@ _EN: Dict[str, str] = {
     "quiet_header": "🌙 <b>Quiet day | {date}</b>\nNothing reached {threshold} {period}.",
     "quiet_header_sent": (
         "🌙 <b>No new jobs for the digest | {date}</b>\n"
-        "Already sent {period}: {count} (WOW alerts or /digest)."
+        "Already sent {period}: {count} (WOW alerts or digests)."
     ),
     "period_since": "since {since}",
     "period_day": "in the last 24 h",
