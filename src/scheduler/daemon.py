@@ -43,7 +43,7 @@ from src.bot.state import BotStateStore
 from src.config import get_settings
 from src.evaluator.chain import ProviderChainEvaluator, build_chain_from_settings
 from src.evaluator.errors import ConfigurationError, EvaluationRejected, ProvidersUnavailable, StopRequested
-from src.evaluator.scoring import ScoringPolicy, decide_wow, no_profile_policy
+from src.evaluator.scoring import FitDecision, ScoringPolicy, decide_wow, no_profile_policy
 from src.filters.rules import CompiledRule
 from src.health.detect import ProblemTracker, detect_problems
 from src.health.records import (
@@ -94,6 +94,38 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
     """A lock or busy timeout (transient), as opposed to a missing table or an I/O error."""
     text = str(exc).lower()
     return "locked" in text or "busy" in text
+
+
+def _fit_of(eval_res: Any) -> Optional[FitDecision]:
+    """The fit decision a result carries (fact mode), else None (also for test doubles)."""
+    fit = getattr(eval_res, "fit", None)
+    return fit if isinstance(fit, FitDecision) else None
+
+
+def _copy_fit_fields(job: JobPosting, eval_res: Any) -> None:
+    """Put the stored facts, verdicts and reject cause on ``job`` too, for the alert text."""
+
+    def text(name: str) -> Optional[str]:
+        value = getattr(eval_res, name, None)
+        return value if isinstance(value, str) else None
+
+    job.eval_work_mode = text("work_mode")
+    job.eval_office_city = text("office_city") if job.eval_work_mode is not None else None
+    languages = getattr(eval_res, "required_languages", None)
+    job.eval_required_languages = (
+        [item.model_dump() if hasattr(item, "model_dump") else dict(item)
+         for item in languages if hasattr(item, "model_dump") or isinstance(item, dict)]
+        if job.eval_work_mode is not None and isinstance(languages, list) else []
+    )
+    job.eval_location_verdict = text("location_verdict")
+    job.eval_location_reason = text("location_reason")
+    job.eval_language_verdict = text("language_verdict")
+    checks = getattr(eval_res, "language_checks", None)
+    job.eval_language_checks = (
+        [dict(c) for c in checks if isinstance(c, dict)]
+        if job.eval_language_verdict is not None and isinstance(checks, list) else []
+    )
+    job.eval_reject_cause = text("reject_cause")
 
 
 def sanitize_error_message(message: Optional[str]) -> Optional[str]:
@@ -749,6 +781,7 @@ class DaemonService:
                     hard_reject=eval_res.hard_reject,
                     is_core_role=eval_res.is_core_role,
                     policy=policy,
+                    fit=_fit_of(eval_res),
                 )
                 if dry_run:
                     evaluated_count += 1
@@ -775,6 +808,7 @@ class DaemonService:
                     job.eval_languages = eval_res.language_requirements
                     job.eval_pros = eval_res.pros
                     job.eval_cons = eval_res.cons
+                    _copy_fit_fields(job, eval_res)
                     sent = self.notifier.send_wow_alert(
                         job, lang=profile.output_language if profile else None
                     )
