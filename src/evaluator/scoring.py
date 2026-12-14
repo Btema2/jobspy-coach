@@ -46,10 +46,13 @@ REASON_CITY_UNKNOWN = "city_unknown"
 REASON_UNKNOWN_CITY_OK = "unknown_city_ok"
 REASON_UNKNOWN_CITY_OUTSIDE = "unknown_city_outside"
 REASON_UNKNOWN_NO_CITY = "unknown_no_city"
+# Fact mode, but the answer reported no work mode at all (an old-shape answer, a model that ignored the
+# instruction): nothing could be decided (``facts_missing_fit``).
+REASON_FACTS_MISSING = "facts_missing"
 LOCATION_REASONS = (
     REASON_REMOTE_OK, REASON_REMOTE_NOT_WANTED, REASON_REMOTE_COUNTRY_OUTSIDE, REASON_REMOTE_COUNTRY_UNKNOWN,
     REASON_ONSITE_NOT_WANTED, REASON_CITY_OK, REASON_CITY_OUTSIDE, REASON_CITY_UNKNOWN,
-    REASON_UNKNOWN_CITY_OK, REASON_UNKNOWN_CITY_OUTSIDE, REASON_UNKNOWN_NO_CITY,
+    REASON_UNKNOWN_CITY_OK, REASON_UNKNOWN_CITY_OUTSIDE, REASON_UNKNOWN_NO_CITY, REASON_FACTS_MISSING,
 )
 
 # Language verdicts (per required language and for the job: the worst one).
@@ -245,6 +248,25 @@ def decide_fit(
     )
 
 
+def facts_missing_fit(policy: ScoringPolicy) -> Optional[FitDecision]:
+    """The fit of a fact-mode answer that reported no work mode: no facts, so nothing is decided and nothing is
+    rejected for location or language (whatever ``unknown_mode`` says); the location (when a work-location
+    preference is set) is ``unclear`` / ``facts_missing``, there is no language verdict, and ``check_location``
+    keeps the job below WOW. None outside fact mode."""
+    if not policy.extracts_facts:
+        return None
+    located = policy.work_locations.is_set
+    return FitDecision(
+        location=LOCATION_UNCLEAR if located else None,
+        location_reason=REASON_FACTS_MISSING if located else None,
+        language=None,
+        language_checks=(),
+        reject=False,
+        check_location=True,
+        stretch=False,
+    )
+
+
 # --- policies and scores --------------------------------------------------------------------------------
 
 
@@ -369,9 +391,12 @@ def _required_language(fact: RequiredLanguageFact) -> RequiredLanguage:
     return RequiredLanguage(fact.code, fact.level, fact.required, fact.quote)
 
 
-def facts_from_result(result: Any) -> JobFacts:
-    """The facts of a validated model answer (a missing work mode reads as ``unknown``)."""
+def facts_from_result(result: Any) -> Optional[JobFacts]:
+    """The facts of a validated model answer; None when it reported no work mode at all (then its office city
+    and language list are not facts either: a missing list must not pass every language check)."""
     mode = getattr(result, "work_mode", None)
+    if mode is None:
+        return None
     languages = getattr(result, "required_languages", None) or []
     return JobFacts(
         work_mode=mode if mode in WORK_MODES else "unknown",

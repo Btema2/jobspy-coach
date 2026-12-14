@@ -2,7 +2,7 @@ import html
 from typing import Any, Dict, List, Optional, Tuple
 from src.evaluator.places import display_place
 from src.evaluator.schemas import WORK_MODES
-from src.evaluator.scoring import LOCATION_REASONS
+from src.evaluator.scoring import LOCATION_REASONS, REASON_FACTS_MISSING
 from src.i18n import language_name, t
 from src.scraper.version_checker import VersionCheckResult
 from src.storage.models import JobPosting
@@ -100,11 +100,15 @@ def _language_fit_line(job: JobPosting, lang: Optional[str]) -> Optional[str]:
 def format_fit_lines(job: JobPosting, lang: Optional[str] = None, prefix: str = WOW_LINE_PREFIX) -> str:
     """Where the job is and how its required languages compare, each line starting with ``prefix``.
 
-    Empty unless the job has stored facts (``eval_work_mode`` set): every other job keeps today's text. The
+    Empty unless the job has stored facts (``eval_work_mode`` set) or its fact-mode answer reported none
+    (location reason ``facts_missing``, a location line only): every other job keeps today's text. The
     location line needs a location verdict, the language line a language verdict and at least one check (at
     most ``MAX_FIT_LANGUAGES``, worst first). Every value from the job or the model is escaped.
     """
     if job.eval_work_mode is None:
+        if job.eval_location_reason == REASON_FACTS_MISSING:
+            line = _location_fit_line(job, lang)
+            return prefix + line if line else ""
         return ""
     lines = [line for line in (_location_fit_line(job, lang), _language_fit_line(job, lang)) if line]
     return "".join(prefix + line for line in lines)

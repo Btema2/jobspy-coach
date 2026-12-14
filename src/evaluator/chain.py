@@ -67,6 +67,7 @@ from src.evaluator.scoring import (  # noqa: F401  (constants re-exported for ex
     ScoringPolicy,
     decide_fit,
     facts_from_result,
+    facts_missing_fit,
     final_score,
     fit_columns,
     found_with_remote_filter,
@@ -266,10 +267,11 @@ class ProviderChainEvaluator:
         if result.matches_bonus_criteria and not policy.bonus_enabled:
             logger.debug("Model set matches_bonus_criteria but no bonus criteria are configured; bonus ignored")
         # Fact mode: code decides location and languages from the extracted facts. Outside it the facts are
-        # cleared, so nothing is stored that no preference asked for.
+        # cleared, so nothing is stored that no preference asked for; likewise when a fact-mode answer reported
+        # no work mode at all (nothing is decided then: never a reject, never a WOW).
         fit = None
-        if policy.extracts_facts:
-            facts = facts_from_result(result)
+        facts = facts_from_result(result) if policy.extracts_facts else None
+        if facts is not None:
             result.work_mode = facts.work_mode
             result.office_city = facts.office_city
             fit = decide_fit(
@@ -283,6 +285,9 @@ class ProviderChainEvaluator:
             result.work_mode = None
             result.office_city = None
             result.required_languages = []
+            if policy.extracts_facts:
+                fit = facts_missing_fit(policy)
+                logger.info("Facts missing: %r: the answer reported no work mode; nothing decided (no WOW)", job.title)
         final = final_score(
             raw,
             hard_reject=result.hard_reject,
@@ -325,7 +330,7 @@ class ProviderChainEvaluator:
             hard_reject=result.hard_reject, raw=raw, title_reason=title_reason, fit=fit
         )
         result.fit = fit
-        if fit is not None and (fit.reject or fit.check_location or fit.stretch):
+        if facts is not None and fit is not None and (fit.reject or fit.check_location or fit.stretch):
             logger.info(
                 "Fit: %r location=%s (%s) language=%s raw model score %.1f, final score %g%s",
                 job.title, fit.location, fit.location_reason, fit.language, raw, final,

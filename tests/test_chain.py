@@ -1043,8 +1043,45 @@ def test_fact_mode_language_stretch():
     assert result.fit.stretch is True
 
 
-def test_fact_mode_missing_facts_read_as_unknown_work_mode():
-    result = _evaluate(LISBON_ONLY, make_job(location="Remote"), score=10.0, is_core_role=True)
+@pytest.mark.parametrize("unknown_mode", ["check", "reject"])
+def test_fact_mode_answer_without_facts_decides_nothing(caplog, unknown_mode):
+    """No work mode in the answer (a model that ignored instruction 7, an old-shape answer): nothing is stored
+    as a fact and nothing is decided; the job is never rejected for it and never reaches WOW."""
+    policy = ScoringPolicy(
+        system_prompt="P", wow_threshold=9.0, core_cap=None,
+        work_locations=WorkLocations(("Lisbon",), ("portugal",), unknown_mode),
+        candidate_languages=(CandidateLanguage("en", "C1"),),
+    )
+    job = make_job(title="Product Designer", location="Munich, Germany", description="SECRET DESCRIPTION " * 20)
+    with caplog.at_level(logging.INFO, logger="src.evaluator.chain"):
+        result = _evaluate(policy, job, score=9.5, is_core_role=True, office_city="Munich",
+                           required_languages=[{"code": "de", "level": "C2", "quote": "QUOTED"}])
+    assert result.raw_score == 9.5 and result.score == 8.9  # wow - 0.1, not a reject
+    assert (result.work_mode, result.office_city, result.required_languages) == (None, None, [])
+    assert (result.location_verdict, result.location_reason) == ("unclear", "facts_missing")
+    assert result.language_verdict is None and result.language_checks == []
+    assert result.reject_cause is None
+    fit = result.fit
+    assert (fit.reject, fit.check_location, fit.stretch, fit.language, fit.language_checks) == (
+        False, True, False, None, ())
+    titled = [r for r in caplog.records if "Product Designer" in r.getMessage()]
+    assert len(titled) == 1 and titled[0].levelno == logging.INFO
+    assert titled[0].getMessage().startswith("Facts missing:")
+    assert "SECRET" not in caplog.text and "QUOTED" not in caplog.text and "Munich" not in caplog.text
+
+
+def test_fact_mode_answer_without_facts_and_only_languages_set():
+    result = _evaluate(LANGUAGES, make_job(location="Remote"), score=10.0, is_core_role=True,
+                       required_languages=[{"code": "de", "level": "C2"}])
+    assert result.score == 8.4  # never WOW, never a language gap from a list the answer did not mark as facts
+    assert result.location_verdict is None and result.location_reason is None
+    assert result.language_verdict is None and result.reject_cause is None
+    assert result.work_mode is None and result.required_languages == []
+    assert result.fit.check_location is True and result.fit.reject is False
+
+
+def test_fact_mode_work_mode_unknown_is_a_fact():
+    result = _evaluate(LISBON_ONLY, make_job(location="Remote"), score=10.0, is_core_role=True, work_mode="unknown")
     assert result.work_mode == "unknown"
     assert (result.location_verdict, result.location_reason) == ("unclear", "unknown_no_city")
     assert result.score == 8.4  # check: never WOW

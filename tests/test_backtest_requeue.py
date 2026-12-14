@@ -473,6 +473,19 @@ def test_rebucket_counts_rows_without_facts_and_still_rebuckets_them(db):
     assert rebucket_evaluated(db, _policy(), dry_run=True).no_facts == 0  # no preference: nothing to re-decide
 
 
+def test_rebucket_treats_a_row_whose_answer_had_no_facts_as_a_row_without_facts(db):
+    """Evaluated in fact mode, but the answer reported no work mode: no facts were stored, so a re-score
+    counts it in ``no_facts`` and re-buckets it by thresholds and title rules only, like an older row."""
+    job_id = _evaluated(db, 1, raw=9.5, score=8.4)
+    _set(db, job_id, eval_location_verdict="unclear", eval_location_reason="facts_missing")
+
+    result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",), mode="reject"))
+    assert (result.checked, result.no_facts) == (1, 1)
+    row = _row(db, job_id)
+    assert row.eval_work_mode is None and row.eval_reject_cause is None
+    assert row.notification_status == "pending" and not row.eval_is_wow
+
+
 def test_rebucket_writes_the_reject_cause_of_older_rows(db):
     job_id = _evaluated(db, 1, raw=8.0, score=2.0, reject=True, status="dismissed")
     result = rebucket_evaluated(db, _policy())

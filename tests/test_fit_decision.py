@@ -367,17 +367,41 @@ def test_stored_reject_cause(fields, expected):
 
 
 def test_facts_from_result():
-    result = JobEvaluationResult.model_validate({
-        "score": 7, "summary": "A short summary here.", "reasoning": "r",
+    answer = {
+        "score": 7, "summary": "A short summary here.", "reasoning": "r", "work_mode": "sideways",
         "office_city": "Lisbon",
         "required_languages": [{"code": "English", "level": "C1", "quote": "fluent English"},
                                {"code": "de", "level": None, "required": False}],
-    })
-    facts = facts_from_result(result)
+    }
+    facts = facts_from_result(JobEvaluationResult.model_validate(answer))
     assert facts == JobFacts(
         "unknown", "Lisbon",
         (RequiredLanguage("en", "C1", True, "fluent English"), RequiredLanguage("de", None, False, "")),
     )
+    # no work mode at all: the answer carries no facts (never read as "unknown" with no languages)
+    del answer["work_mode"]
+    assert facts_from_result(JobEvaluationResult.model_validate(answer)) is None
+    assert facts_from_result(JobEvaluationResult.model_validate({**answer, "work_mode": None})) is None
+
+
+def test_facts_missing_fit():
+    from src.evaluator.scoring import REASON_FACTS_MISSING, facts_missing_fit
+
+    assert REASON_FACTS_MISSING == "facts_missing"
+    assert facts_missing_fit(_policy()) is None
+    for mode in ("check", "reject"):
+        fit = facts_missing_fit(_policy(cities=("Lisbon",), mode=mode, langs=LANGS))
+        assert fit == FitDecision(LOCATION_UNCLEAR, REASON_FACTS_MISSING, None, (), False, True, False)
+        assert fit.location_rejects is False
+    only_languages = facts_missing_fit(_policy(langs=LANGS))
+    assert only_languages == FitDecision(None, None, None, (), False, True, False)
+    policy = _policy(cities=("Lisbon",), mode="reject", core_cap=None)
+    fit = facts_missing_fit(policy)
+    assert final_score(9.5, hard_reject=False, bonus_flag=False, is_core_role=True, title_reason=None,
+                       policy=policy, fit=fit) == 8.4
+    assert not decide_wow(8.4, hard_reject=False, is_core_role=True, policy=policy, fit=fit)
+    assert reject_cause(hard_reject=False, raw=9.5, title_reason=None, fit=fit) is None
+    assert reject_cause(hard_reject=True, raw=9.5, title_reason=None, fit=fit) == CAUSE_DEALBREAKER
 
 
 def test_facts_from_job():

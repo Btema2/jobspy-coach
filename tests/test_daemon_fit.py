@@ -30,6 +30,8 @@ ANSWERS: Dict[str, dict] = {
     "Spanish Designer": _answer(9.5, is_core_role=True, work_mode="remote",
                                 required_languages=[{"code": "es", "level": "C1"}]),
     "Dealbreaker Designer": _answer(9.0, is_core_role=True, hard_reject=True, work_mode="remote"),
+    "Silent Designer": _answer(9.5, is_core_role=True, office_city="Munich",
+                               required_languages=[{"code": "de", "level": "C2"}]),  # no work mode at all
 }
 
 
@@ -162,3 +164,22 @@ def test_decide_wow_receives_the_fit(tmp_path):
     assert daemon.evaluate_unprocessed().as_tuple() == (1, 0)
     daemon.notifier.send_wow_alert.assert_not_called()
     assert daemon.db.get_job_by_id(job_id).notification_status == "pending"
+
+
+@pytest.mark.parametrize("unknown_mode", ["check", "reject"])
+def test_an_answer_without_facts_stores_none_and_is_never_rejected(tmp_path, unknown_mode):
+    daemon = _daemon(tmp_path, work_locations=WorkLocations(("Lisbon",), ("portugal",), unknown_mode),
+                     candidate_languages=(CandidateLanguage("en", "C1"),))
+    silent = _save(daemon, 1, "Silent Designer", "Munich, Germany")
+
+    assert daemon.evaluate_unprocessed().as_tuple() == (1, 0)
+    row = daemon.db.get_job_by_id(silent)
+    assert row.eval_score == 8.4 and row.notification_status == "pending" and not row.eval_is_wow
+    assert (row.eval_work_mode, row.eval_office_city, row.eval_required_languages) == (None, None, [])
+    assert (row.eval_location_verdict, row.eval_location_reason) == ("unclear", "facts_missing")
+    assert row.eval_language_verdict is None and row.eval_reject_cause is None
+    with daemon.db._get_connection() as conn:
+        raw = conn.execute(
+            "SELECT eval_work_mode, eval_office_city, eval_required_languages FROM jobs WHERE id = ?", (silent,)
+        ).fetchone()
+    assert tuple(raw) == (None, None, None)

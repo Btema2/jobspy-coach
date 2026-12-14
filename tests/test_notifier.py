@@ -848,6 +848,17 @@ def test_no_facts_means_no_fit_lines_even_with_verdicts():
     assert "📍 Hybrid" not in format_wow_alert(no_checks, lang="en")[0]
 
 
+def test_an_answer_without_facts_shows_its_location_line():
+    """No stored facts, but the location could not be decided because the answer reported no work mode."""
+    job = _fit_job(eval_work_mode=None, eval_office_city=None, location="Munich, Bavaria, Germany",
+                   eval_location_verdict="unclear", eval_location_reason="facts_missing")
+    text, _ = format_wow_alert(job, lang="en")
+    assert "\n📍 Work mode not stated · Munich — work mode not reported (check)\n\n" in text
+    assert "🗣" not in text
+    chunk = format_digest_chunks([job], "15.10.2026", lang="uk")[0]
+    assert "\n   📍 Формат роботи не вказано · Munich — формат роботи не визначено (перевірте)\n" in chunk
+
+
 def test_digest_with_fit_lines_still_chunks_within_the_limit():
     jobs = [
         _fit_job(
