@@ -643,6 +643,28 @@ def test_resume_via_chat_triggers_cycle(svc, clock, translator, telegram, contro
     assert store.read_snapshot().fields.paused is False
 
 
+def test_confirmed_preference_change_offers_a_rescore(svc, clock, translator, telegram, store):
+    from src.bot.commands import RESCORE_CALLBACK, RESCORE_OFFER
+
+    data = propose(svc, clock, translator, telegram, {
+        "op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "de", "level": "B1"}],
+    })
+    reply = svc.on_callback(callback(data))
+    assert "candidate_languages: (none) -&gt; en C1, de B1" in texts(reply)
+    assert reply[-1].text.endswith("\n" + RESCORE_OFFER)
+    assert reply[-1].reply_markup == {"inline_keyboard": [[{"text": "Re-score", "callback_data": RESCORE_CALLBACK}]]}
+
+    data = propose(svc, clock, translator, telegram, {
+        "op": "set_work_locations", "hybrid_onsite_cities": ["Porto"], "remote_countries": [],
+    })
+    reply = svc.on_callback(callback(data))
+    assert reply[-1].text.endswith(RESCORE_OFFER) and reply[-1].reply_markup is not None
+
+    data = propose(svc, clock, translator, telegram, add_role("<ROLE2>"))
+    reply = svc.on_callback(callback(data))
+    assert RESCORE_OFFER not in texts(reply) and all(m.reply_markup is None for m in reply)
+
+
 # --- bare words, /ok, /cancel --------------------------------------------------------------------
 
 

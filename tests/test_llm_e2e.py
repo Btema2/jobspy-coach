@@ -241,6 +241,44 @@ def test_free_text_change_end_to_end(tmp_path, quiet_httpx):
     assert h.version() == base_version + 1
 
 
+def test_e2e_work_locations_and_dealbreakers_then_rescore_offer(tmp_path, quiet_httpx):
+    """A location wish becomes set_work_locations plus the dealbreakers without that prose; both are shown, the
+    confirm applies them and offers the Re-score button."""
+    from src.bot.commands import RESCORE_CALLBACK, RESCORE_OFFER
+
+    dealbreakers = "Sales targets.\nCommission-only pay."
+    answer = json.dumps({"kind": "proposal", "operations": [
+        {"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon"], "remote_countries": ["Portugal"],
+         "unknown_mode": "check"},
+        {"op": "set_text", "field": "dealbreakers", "value": dealbreakers},
+    ]})
+    h = Harness(tmp_path, ScriptedLLM(nim_reply(answer)), ScriptedLLM(), consent=True)
+    base_version = h.version()
+    h.start()
+    try:
+        h.telegram.fake.queue_updates([message_update(1, "hybrid only in Lisbon, otherwise remote in Portugal")])
+        assert wait_for(lambda: any(b.startswith("pc:") for c in h.telegram.sent() for b in buttons(c)))
+        proposal = "\n".join(h.telegram.texts())
+        assert "work_locations: (none) -&gt; hybrid/on-site: Lisbon; remote: portugal; unknown: check" in proposal
+        assert "<b>New dealbreakers</b>" in proposal and "Sales targets.\nCommission-only pay." in proposal
+        accept = next(b for c in h.telegram.sent() for b in buttons(c) if b.startswith("pc:") and b.endswith(":a"))
+
+        h.telegram.fake.queue_updates([callback_update(2, accept)])
+        assert wait_for(lambda: any(RESCORE_CALLBACK in buttons(c) for c in h.telegram.sent()))
+        offer = next(c for c in h.telegram.sent() if RESCORE_CALLBACK in buttons(c))
+        assert offer["text"].endswith(RESCORE_OFFER)
+        snapshot = h.store.read_snapshot()
+        assert snapshot.version == base_version + 1
+        assert snapshot.fields.work_locations.hybrid_onsite_cities == ("Lisbon",)
+        assert snapshot.fields.work_locations.remote_countries == ("portugal",)
+        assert snapshot.fields.dealbreakers == dealbreakers
+
+        h.telegram.fake.queue_updates([callback_update(3, RESCORE_CALLBACK)])
+        assert wait_for(lambda: any("explanations updated: 0" in t for t in h.telegram.texts()))
+    finally:
+        h.finish()
+
+
 def test_e2e_injection_and_logs(tmp_path, caplog, quiet_httpx):
     """A pasted text with injected instructions and a model that obeys: nothing applied, nothing logged."""
     obey = json.dumps(
