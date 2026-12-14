@@ -304,6 +304,35 @@ def test_rebucket_dry_run_writes_nothing(db):
     assert _row(db, job_id).notification_status == "pending"
 
 
+def test_rebucket_counts_only_the_rows_written(db, monkeypatch):
+    """A row alerted between the read and the write is skipped by the status guard and counted nowhere."""
+    alerted_id = _evaluated(db, 1, raw=7.0, score=7.0, title="Alerted meanwhile")
+    moved_id = _evaluated(db, 2, raw=6.0, score=6.0, status="dismissed", title="Moved")
+    real = db.apply_rebucket_ids
+
+    def alert_first(changes):
+        _set(db, alerted_id, notification_status="instant_sent")
+        return real(changes)
+
+    monkeypatch.setattr(db, "apply_rebucket_ids", alert_first)
+    result = rebucket_evaluated(db, _policy(digest_threshold=7.5, wow_threshold=8.5))
+    assert result.checked == 2
+    assert (result.changed, result.to_digest, result.to_dismissed) == (0, 0, 0)
+    assert result.samples == ()
+    assert _row(db, alerted_id).notification_status == "instant_sent"
+
+    _set(db, alerted_id, notification_status="dismissed")
+    result = rebucket_evaluated(db, _policy(digest_threshold=5.5))  # both would move; one is alerted meanwhile
+    assert (result.changed, result.to_digest, result.to_dismissed, result.samples) == (1, 1, 0, ("Moved",))
+    assert _row(db, moved_id).notification_status == "pending"
+
+
+def test_rebucket_dry_run_counts_the_planned_rows(db):
+    _evaluated(db, 1, raw=7.0, score=7.0, title="Planned")
+    result = rebucket_evaluated(db, _policy(digest_threshold=7.5), dry_run=True)
+    assert (result.changed, result.to_digest, result.to_dismissed, result.samples) == (1, 0, 1, ("Planned",))
+
+
 def test_rebucket_applies_a_title_rule_that_now_matches(db):
     job_id = _evaluated(db, 1, raw=8.0, score=8.0, title="<TERM> coach")
     rebucket_evaluated(db, _policy(rules=(_rule("<TERM>"),)))

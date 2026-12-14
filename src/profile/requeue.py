@@ -85,14 +85,15 @@ def rebucket_evaluated(
     ``changed``, ``to_digest``, ``to_dismissed`` and ``samples`` cover only rows whose score or status changed;
     a row whose only change is its verdicts or reject cause (e.g. the first re-score after an upgrade) is
     written too, but counted as ``details_updated``, so the user is never told that jobs moved when none did.
+    Every count and sample comes from the rows actually written (a row alerted between the read and the write
+    is skipped by the status guard and counted nowhere); a dry run counts the planned changes.
     """
     rows = db.get_rebucket_candidates(max_age_days)
     too_old = db.count_rebucket_older_than(max_age_days)
     changes: List[Tuple[int, float, str, Dict[str, Any]]] = []
-    moved: List[int] = []
+    moved: List[Tuple[int, str, str]] = []  # (id, new status, title) of rows whose score or status changes
     details: List[int] = []
-    samples: List[str] = []
-    skipped = to_digest = to_dismissed = no_facts = 0
+    skipped = no_facts = 0
     for job in rows:
         if None in (job.eval_raw_score, job.eval_is_core_role, job.eval_bonus_flag, job.eval_hard_reject):
             skipped += 1
@@ -130,21 +131,15 @@ def rebucket_evaluated(
         if same_bucket:
             details.append(job.id)
             continue
-        moved.append(job.id)
-        if status == "pending":
-            to_digest += 1
-        else:
-            to_dismissed += 1
-        if len(samples) < SAMPLE_LIMIT:
-            samples.append(job.title)
-    if dry_run:
-        changed, details_updated = len(moved), len(details)
-    else:
+        moved.append((job.id, status, job.title))
+    if not dry_run:  # count only the rows written (the status guard skips a row alerted meanwhile)
         written = db.apply_rebucket_ids(changes)
-        changed = sum(1 for job_id in moved if job_id in written)
-        details_updated = sum(1 for job_id in details if job_id in written)
+        moved = [item for item in moved if item[0] in written]
+        details = [job_id for job_id in details if job_id in written]
+    to_digest = sum(1 for _, status, _ in moved if status == "pending")
+    samples = tuple(title for _, _, title in moved[:SAMPLE_LIMIT])
     return RebucketResult(
-        len(rows), changed, skipped, to_digest, to_dismissed, tuple(samples), too_old, no_facts, details_updated
+        len(rows), len(moved), skipped, to_digest, len(moved) - to_digest, samples, too_old, no_facts, len(details)
     )
 
 
