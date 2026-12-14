@@ -294,6 +294,24 @@ def test_display_place_reads_the_office_city_like_the_decision(office_city, loca
     assert display_place(office_city, location) == expected
 
 
+@pytest.mark.parametrize(
+    "office_city, location, expected",
+    [
+        ("Munich, Germany", "United States", ("Munich", "germany")),
+        ("London", "Dublin, County Dublin, Ireland", ("London", None)),  # the location is about another city
+        ("Munich", "Germany", ("Munich", None)),  # a country-only location says nothing about the office city
+        ("London", "London, Ontario, Canada", ("London", "canada")),  # same city: the location's country
+        ("Dublin", "Dublin, OH", ("Dublin", "usa")),
+        ("London, Ontario, Canada", "London, United Kingdom", ("London", "canada")),  # its own country wins
+        (None, "London, Ontario, Canada", ("London", "canada")),
+        ("Remote", "Vienna, Austria", ("Vienna", "austria")),
+        (None, "Austria", (None, None)),
+    ],
+)
+def test_place_city_and_country_reads_the_country_of_the_text_the_city_came_from(office_city, location, expected):
+    assert places.place_city_and_country(office_city, location) == expected
+
+
 def test_place_city_is_the_city_the_decision_reads():
     assert places.place_city("Remote", "Porto, Porto, Portugal") == "Porto"
     assert places.place_city("Munich, Bavaria, Germany", "Lisbon") == "Munich"

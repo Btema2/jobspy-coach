@@ -179,10 +179,10 @@ def _city_country(city: Optional[str]) -> Optional[str]:
 
 
 def city_matches(city: str, listed: str, country: Optional[str]) -> bool:
-    """True when ``listed`` names the job's ``city`` (same ``city_key``). When ``country`` (the country the
-    job's location names) is known and the city is in the table with another country, it is a different
-    city of the same name (``London, Ontario, Canada`` is not London): no match. A city outside the table
-    compares by its name only."""
+    """True when ``listed`` names the job's ``city`` (same ``city_key``). When ``country`` (the country named
+    by the text the city came from) is known and the city is in the table with another country, it is a
+    different city of the same name (``London, Ontario, Canada`` is not London): no match. A city outside
+    the table compares by its name only."""
     if city_key(city) != city_key(listed):
         return False
     table_country = _city_country(listed)
@@ -224,11 +224,33 @@ def job_country(
     )
 
 
+def place_city_and_country(
+    office_city: Optional[str], location: Optional[str]
+) -> Tuple[Optional[str], Optional[str]]:
+    """The city the hybrid / on-site decision reads (``place_city``) and the country named by the text that
+    city came from, for ``city_matches``.
+
+    An office city uses its own country (``"Munich, Germany"``), else the job location's country only when
+    the location names the same city (``"London"`` with ``"London, Ontario, Canada"`` is in Canada); a
+    location about another city or only a country says nothing about the office city (``"London"`` with
+    ``"Dublin, Ireland"`` has no known country). A city from the job location uses the location's country.
+    """
+    office = job_city(office_city) if office_city and office_city.strip() else None
+    if office:
+        country = location_country(office_city)
+        if country is None:
+            here = job_city(location)
+            if here is not None and city_key(here) == city_key(office):
+                country = location_country(location)
+        return office, country
+    city = job_city(location)
+    return city, (location_country(location) if city else None)
+
+
 def place_city(office_city: Optional[str], location: Optional[str]) -> Optional[str]:
     """The city the hybrid / on-site decision reads: the office city read like a job location (a country,
     region or remote word is no city), else the job city."""
-    city = job_city(office_city) if office_city and office_city.strip() else None
-    return city or job_city(location)
+    return place_city_and_country(office_city, location)[0]
 
 
 def display_place(office_city: Optional[str], location: Optional[str]) -> Optional[str]:

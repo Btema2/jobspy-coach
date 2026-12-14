@@ -168,6 +168,34 @@ def test_city_matching_respects_the_country_the_location_names(mode, office, loc
     assert (fit.location, fit.location_reason) == (verdict, reason)
 
 
+LISTED = ("Berlin", "Munich", "London")
+
+
+@pytest.mark.parametrize(
+    "mode,office,location,verdict,reason",
+    [
+        # the office city names its own country: the job location's country is about another place
+        ("hybrid", "Munich, Germany", "United States", "ok", "city_ok"),
+        ("onsite", "Munich, Germany", "Berlin, Germany", "ok", "city_ok"),
+        # a bare office city has no country of its own; the location's country belongs to another city
+        ("hybrid", "London", "Dublin, County Dublin, Ireland", "ok", "city_ok"),
+        # the location names the same city: its country is the office city's
+        ("hybrid", "London", "London, Ontario, Canada", "mismatch", "city_outside"),
+        ("hybrid", "München", "Munich, Bavaria, Germany", "ok", "city_ok"),
+        # the office city's own country wins
+        ("onsite", "London, Ontario, Canada", None, "mismatch", "city_outside"),
+        ("onsite", "London, Ontario, Canada", "Remote", "mismatch", "city_outside"),
+        ("hybrid", "London, Ontario, Canada", "London, United Kingdom", "mismatch", "city_outside"),
+        # the city comes from the job location: the location's country decides
+        ("hybrid", None, "London, Ontario, Canada", "mismatch", "city_outside"),
+        ("hybrid", "Remote", "London, Ontario, Canada", "mismatch", "city_outside"),
+    ],
+)
+def test_city_matching_reads_the_country_of_the_text_the_city_came_from(mode, office, location, verdict, reason):
+    fit = _decide(_facts(mode, office), _policy(LISTED), location)
+    assert (fit.location, fit.location_reason) == (verdict, reason)
+
+
 @pytest.mark.parametrize(
     "location,mode,reject,check",
     [
