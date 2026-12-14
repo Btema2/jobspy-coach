@@ -241,6 +241,18 @@ def _migration_7_health_log(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS health_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 
 
+def _migration_8_structured_fit(conn: sqlite3.Connection) -> None:
+    # Structured candidate preferences (JSON; '[]' / '{}' mean "not set") and, per job, the facts the model
+    # extracted and the verdicts code derived from them (all nullable: NULL work mode means "no facts").
+    ensure_column(conn, "profile", "candidate_languages", "TEXT NOT NULL DEFAULT '[]'")
+    ensure_column(conn, "profile", "work_locations", "TEXT NOT NULL DEFAULT '{}'")
+    for column in (
+        "eval_work_mode", "eval_office_city", "eval_required_languages", "eval_location_verdict",
+        "eval_location_reason", "eval_language_verdict", "eval_language_checks", "eval_reject_cause",
+    ):
+        ensure_column(conn, "jobs", column, "TEXT")
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "foundations", _migration_1_foundations),
     (2, "profile_core", _migration_2_profile_core),
@@ -249,6 +261,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (5, "llm_layer", _migration_5_llm_layer),
     (6, "bot_members", _migration_6_bot_members),
     (7, "health_log", _migration_7_health_log),
+    (8, "structured_fit", _migration_8_structured_fit),
 ]
 
 
