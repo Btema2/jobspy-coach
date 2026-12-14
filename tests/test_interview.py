@@ -798,6 +798,15 @@ def test_languages_confirm_step_shows_the_levels_read():
     assert check == iv.CONFIRM_CHECKS["languages"] + " Send ok if it is right, or correct or complete it."
 
 
+def test_languages_confirm_step_reads_level_words():
+    s = state()
+    iv.add_note(s, "languages", "fluent English, basic German")
+    noted, read, check = iv.question_for(s, "languages").split("\n")
+    assert noted == "Your working languages: I noted “fluent English, basic German”."
+    assert read == "I read the levels as: English B2, German A2."
+    assert check.startswith(iv.CONFIRM_CHECKS["languages"])
+
+
 def test_confirm_steps_without_levels_read_stay_unchanged():
     s = state()
     iv.add_note(s, "languages", "in English")  # a language without a level: nothing read
