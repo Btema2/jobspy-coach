@@ -27,3 +27,14 @@ def no_real_bot_poller(monkeypatch):
     from src.scheduler.daemon import DaemonService
 
     monkeypatch.setattr(DaemonService, "_start_bot", lambda self: None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_real_summary_llm(monkeypatch):
+    """The quiet-day report's AI summary must never reach a provider built from the real ``.env`` in a test.
+
+    Tests of the summary give the daemon their own scripted ``ChatLLM`` (``daemon._summary_llm = lambda: llm``).
+    """
+    from src.scheduler.daemon import DaemonService
+
+    monkeypatch.setattr(DaemonService, "_summary_llm", lambda self: None, raising=False)

@@ -13,7 +13,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
@@ -45,6 +45,25 @@ from src.evaluator.chain import ProviderChainEvaluator, build_chain_from_setting
 from src.evaluator.errors import ConfigurationError, EvaluationRejected, ProvidersUnavailable, StopRequested
 from src.evaluator.scoring import ScoringPolicy, decide_wow, no_profile_policy
 from src.filters.rules import CompiledRule
+from src.health.detect import ProblemTracker, detect_problems
+from src.health.records import (
+    AI_DOWN,
+    AI_IDLE,
+    AI_NO_KEY,
+    AI_OK,
+    SKIP_DB_BUSY,
+    SKIP_NO_PROFILE,
+    SKIP_NO_QUERIES,
+    SKIP_PAUSED,
+    SKIP_PROFILE_ERROR,
+    BoardCounts,
+    CycleRecord,
+    parse_utc,
+    utc_iso,
+)
+from src.health.report import format_health_line, format_quiet_report
+from src.health.summary import SUMMARY_MAX_JOBS, SUMMARY_MIN_SCORED, summarise_misses
+from src.health.window import WindowStats, choose_tip, collect_window, window_start
 from src.logging_config import redact_secrets
 from src.profile.compiler import CompiledProfile, compile_profile
 from src.profile.errors import ProfileError
@@ -63,6 +82,8 @@ logger = logging.getLogger(__name__)
 
 _MAX_STORED_ERROR_CHARS = 300
 CHAT_UNCONFIGURED_TTL_SECONDS = 60.0
+HEALTH_LOOKBACK_DAYS = 8  # run-log days the health check reads (a 24 h streak plus a long gap before it)
+LAST_MORNING_KEY = "last_morning_at"  # health_state: when the last morning message was delivered (UTC ISO)
 
 # Default of ``evaluate_unprocessed(profile=...)``: "resolve the profile now". An explicit ``None`` means
 # "this cycle has no profile" and is never re-resolved (a profile created mid-cycle waits for the next one).
@@ -167,6 +188,8 @@ class ScrapeStats:
     prefiltered: int = 0
     problems: Counter = field(default_factory=Counter)
     problem_details: List[Tuple[str, str, str]] = field(default_factory=list)
+    # board -> [ok, empty, failed] calls (the run log's per-board counts)
+    board_calls: Dict[str, List[int]] = field(default_factory=dict)
 
     @property
     def total_new_saved(self) -> int:
@@ -176,21 +199,39 @@ class ScrapeStats:
         self.problems[(board, reason)] += 1
         self.problem_details.append((query_id, board, reason))
 
+    def _count_call(self, board: str, index: int) -> None:
+        self.board_calls.setdefault(board, [0, 0, 0])[index] += 1
+
     def record(self, query_id: str, board: str, outcome: ScrapeOutcome) -> None:
         board = board.lower()
         if outcome.status == STATUS_OK:
             self.ok += 1
+            self._count_call(board, 0)
         elif outcome.status == STATUS_EMPTY:
             self.empty += 1
+            self._count_call(board, 1)
         elif outcome.status == STATUS_FAILED:
             self.failed += 1
+            self._count_call(board, 2)
         for reason in classify_scrape_problems(board, outcome):
             self._add_problem(query_id, board, reason)
 
     def record_exception(self, query_id: str, board: str, exc: BaseException) -> None:
         board = board.lower()
         self.failed += 1
+        self._count_call(board, 2)
         self._add_problem(query_id, board, _error_reason(board, str(exc) or type(exc).__name__))
+
+    def board_counts(self) -> Tuple[Tuple[str, BoardCounts], ...]:
+        """Per-board calls and problem reasons, boards in first-call order (for the run log)."""
+        boards = list(self.board_calls)
+        boards += [board for board, _ in self.problems if board not in self.board_calls and board not in boards]
+        result = []
+        for board in boards:
+            ok, empty, failed = self.board_calls.get(board, [0, 0, 0])
+            reasons = tuple((reason, n) for (name, reason), n in self.problems.items() if name == board)
+            result.append((board, BoardCounts(ok, empty, failed, reasons)))
+        return tuple(result)
 
     def record_new(self, posting: JobPosting) -> None:
         if posting.pre_filtered:
@@ -300,6 +341,7 @@ class DigestSend:
     total: int
     jobs: int = 0
     more: int = 0
+    quiet: bool = False  # nothing was waiting and the quiet-day report was delivered instead
 
 
 DIGEST_ALREADY_RUNNING = "A digest is already running"
@@ -328,6 +370,7 @@ class _CycleResults:
     profile: Optional[CompiledProfile] = None
     scrape: ScrapeStats = field(default_factory=ScrapeStats)
     summary: EvalSummary = _EMPTY_SUMMARY
+    skip_reason: Optional[str] = None  # why the cycle had no searches to run (``SKIP_*``), None when it had
 
 
 def _iter_completed(futures: Dict[Future, Any], poll_seconds: float = 0.2) -> Iterator[Future]:
@@ -405,6 +448,10 @@ class DaemonService:
         self._rules_dropped_warned = False
         self._alerted: set = set()
         self._alert_lock = threading.Lock()
+        # Health problems alerted in this process (a restart alerts a lasting problem again).
+        self._problems = ProblemTracker()
+        self._health_lock = threading.Lock()
+        self._chat_llm_lock = threading.Lock()
         self._refresh_recipients()  # alerts and digests reach every paired member, with or without the bot
 
     # ----- profile -----
@@ -932,16 +979,20 @@ class DaemonService:
         if not self._digest_lock.acquire(blocking=False):
             self._send_digest_line(DIGEST_ALREADY_RUNNING)
             return
+        text: Optional[str]
         try:
             try:
-                self._run_daily_digest_cycle(False, send_update_notice=False)
-                text = format_digest_result(self._last_digest_send)
+                self._run_daily_digest_cycle(False, send_update_notice=False, morning=False)
+                result = self._last_digest_send
+                # Nothing waiting: the quiet-day report already answered; its result line would only repeat it.
+                text = None if result is not None and result.quiet else format_digest_result(result)
             except Exception as exc:
                 logger.error("On-demand digest failed: %s", type(exc).__name__)
                 text = f"The digest stopped: {esc(type(exc).__name__)}"
         finally:
             self._digest_lock.release()
-        self._send_digest_line(text)
+        if text is not None:
+            self._send_digest_line(text)
 
     def _send_digest_line(self, text: str) -> None:
         try:
@@ -997,6 +1048,7 @@ class DaemonService:
         failure: Optional[Exception] = None
         report: Optional[CycleReport] = None
         results = _CycleResults()
+        started = datetime.now(timezone.utc)
         try:
             try:
                 self._run_pipeline_cycle(None, False, results)
@@ -1004,6 +1056,7 @@ class DaemonService:
                 failure = exc
             finally:
                 notify = self._take_notify()
+            self._record_cycle(started, results, failure)
             if notify:
                 if failure is not None:
                     logger.error("Pipeline cycle failed: %s", type(failure).__name__)
@@ -1016,9 +1069,79 @@ class DaemonService:
             self._cycle_lock.release()
         if notify:
             self._send_report(report)
+        self._check_health()
         if failure is not None and not notify:
             raise failure
         return report
+
+    # ----- health: the run log and the alerts -----
+
+    @staticmethod
+    def _ai_state(summary: EvalSummary, failure: Optional[Exception]) -> str:
+        if isinstance(failure, ConfigurationError):
+            return AI_NO_KEY
+        if summary.stopped_reason == STOPPED_PROVIDERS_UNAVAILABLE:
+            return AI_DOWN
+        if summary.evaluated > 0:
+            return AI_OK
+        return AI_IDLE
+
+    def _record_cycle(self, started: datetime, results: _CycleResults, failure: Optional[Exception]) -> None:
+        """One run-log row per daemon cycle; a failure to write it is logged and never breaks the cycle."""
+        stats, summary = results.scrape, results.summary
+        try:
+            record = CycleRecord(
+                started_at=started,
+                ended_at=datetime.now(timezone.utc),
+                skip_reason=results.skip_reason,
+                calls_ok=stats.ok,
+                calls_empty=stats.empty,
+                calls_failed=stats.failed,
+                boards=stats.board_counts(),
+                new_jobs=stats.new_to_evaluate,
+                prefiltered=stats.prefiltered,
+                evaluated=summary.evaluated,
+                wow_sent=summary.wow_sent,
+                ai_state=self._ai_state(summary, failure),
+                error=type(failure).__name__ if failure is not None else None,
+            )
+            self.db.record_cycle(record)
+        except Exception as exc:
+            logger.warning("Could not record the cycle in the run log: %s", type(exc).__name__)
+
+    def _check_health(self) -> None:
+        """Alert new health problems once and say when an alerted one is gone (English, every member).
+
+        Runs after each daemon cycle, outside the cycle lock. A problem whose alert was not delivered is tried
+        again after the next cycle; so is a recovery line. Never raises.
+        """
+        try:
+            now = datetime.now(timezone.utc)
+            cycles = self.db.get_cycles_since(now - timedelta(days=HEALTH_LOOKBACK_DAYS))
+            detection = detect_problems(cycles, now, self.db.count_unprocessed_jobs())
+        except Exception as exc:
+            logger.warning("Could not check the bot's health: %s", type(exc).__name__)
+            return
+        with self._health_lock:
+            new, gone = self._problems.changes(detection)
+            for problem in new:
+                logger.warning("Health problem: %s", problem.key)
+                if self._send_health_message(problem.alert):
+                    self._problems.mark_alerted(problem)
+            for problem in gone:
+                logger.info("Health problem resolved: %s", problem.key)
+                if self._send_health_message(problem.recovery):
+                    self._problems.mark_recovered(problem.key)
+
+    def _send_health_message(self, text: str) -> bool:
+        try:
+            delivered = bool(self.notifier.send_message(text))
+        except Exception as exc:
+            logger.warning("Could not send a health alert: %s", type(exc).__name__)
+            return False
+        if not delivered:
+            logger.warning("A health alert was not delivered; it is tried again after the next cycle.")
+        return delivered
 
     def _build_report(self, results: _CycleResults, failure: Optional[Exception]) -> CycleReport:
         stats, summary = results.scrape, results.summary
@@ -1099,6 +1222,8 @@ class DaemonService:
         rules = profile.rules if profile is not None else None
         if queries:
             results.scrape = self._scrape_queries(queries, dry_run, rules)
+        else:
+            results.skip_reason = self._skip_reason(profile, problem)
         total_new_saved = results.scrape.total_new_saved
 
         if dry_run:
@@ -1116,6 +1241,19 @@ class DaemonService:
         )
         logger.info(f"Pipeline cycle completed. New: {total_new_saved}, WOW alerts: {results.summary.wow_sent}")
         return results
+
+    @staticmethod
+    def _skip_reason(profile: Optional[CompiledProfile], problem: Optional[str]) -> str:
+        """Why a cycle had no searches to run (for the run log)."""
+        if problem == "no_profile":
+            return SKIP_NO_PROFILE
+        if problem == "db_busy":
+            return SKIP_DB_BUSY
+        if problem == "compile_error":
+            return SKIP_PROFILE_ERROR
+        if profile is not None and profile.paused:
+            return SKIP_PAUSED
+        return SKIP_NO_QUERIES
 
     def _profile_queries(
         self, profile: Optional[CompiledProfile], problem: Optional[str], dry_run: bool
@@ -1240,16 +1378,25 @@ class DaemonService:
         return stats
 
     def run_daily_digest_cycle(self, dry_run: bool = False, *, send_update_notice: bool = True) -> int:
+        """The morning message (the cron job and the CLI ``digest``)."""
         with self._digest_lock:
             return self._run_daily_digest_cycle(dry_run, send_update_notice=send_update_notice)
 
-    def _run_daily_digest_cycle(self, dry_run: bool, *, send_update_notice: bool = True) -> int:
+    def _run_daily_digest_cycle(
+        self, dry_run: bool, *, send_update_notice: bool = True, morning: bool = True
+    ) -> int:
         """The digest body (caller holds ``_digest_lock``); returns the number of qualifying rows taken.
 
         ``send_update_notice``: check PyPI for a python-jobspy update and append the notice (the cron digest;
         ``/digest`` skips it). Records a ``DigestSend`` on ``_last_digest_send`` (not on a dry run).
+
+        With nothing waiting, the quiet-day report goes out instead (so a working bot is never silent in the
+        morning). ``morning`` (the cron and the CLI, not ``/digest``): a normal digest gets the health line, and a
+        delivered message moves the start of the next morning's window to now. ``/digest`` reports over the same
+        window and leaves it where it is.
         """
         self._last_digest_send = None
+        now = datetime.now(timezone.utc)
         if not dry_run:
             expired = self.db.expire_stale_pending_jobs(days=STALE_PENDING_DAYS)
             if expired > 0:
@@ -1266,13 +1413,19 @@ class DaemonService:
             min_score=digest_threshold,
             limit=self.settings.digest_max_items,
         )
+        date_str = datetime.now(ZoneInfo(self.settings.timezone)).strftime("%d.%m.%Y")
         if not pending:
             logger.info("No pending qualifying jobs for daily digest.")
-            if not dry_run:
-                self._last_digest_send = DigestSend(sent=0, total=0)
+            if dry_run:
+                logger.info("[DRY-RUN] The quiet-day report would be sent instead.")
+                return 0
+            window = self._health_window(now, profile, digest_threshold)
+            quiet = self._send_quiet_report(window, profile, digest_threshold, date_str)
+            self._last_digest_send = DigestSend(sent=0, total=0, quiet=quiet)
+            if quiet and morning:
+                self._mark_morning(now)
             return 0
 
-        date_str = datetime.now(ZoneInfo(self.settings.timezone)).strftime("%d.%m.%Y")
         if dry_run:
             logger.info(f"[DRY-RUN] Daily digest would contain {len(pending)} jobs.")
             return len(pending)
@@ -1294,13 +1447,104 @@ class DaemonService:
             except Exception as exc:  # the digest itself must still go out
                 logger.warning("Could not count the jobs left for the next digest: %s", type(exc).__name__)
 
+        extra: Dict[str, Any] = {}
+        if morning:
+            window = self._health_window(now, profile, digest_threshold)
+            if window is not None:
+                try:
+                    extra["health_line"] = format_health_line(window, lang=lang, tz=self.settings.timezone)
+                except Exception as exc:  # the digest goes out without the health line
+                    logger.warning("Could not format the health line: %s", type(exc).__name__)
         sent_count = self.notifier.send_daily_digest(
-            pending, date_str=date_str, update_notice=update_notice, lang=lang
+            pending, date_str=date_str, update_notice=update_notice, lang=lang, **extra
         )
         if sent_count > 0:
             self.db.mark_digest_sent([j.id for j in pending if j.id is not None])
+            if morning:
+                self._mark_morning(now)
         self._last_digest_send = self._digest_send(sent_count, len(pending), more)
         return len(pending)
+
+    # ----- the morning health report -----
+
+    def _health_window(
+        self, now: datetime, profile: Optional[CompiledProfile], threshold: float
+    ) -> Optional[WindowStats]:
+        """What happened since the last morning message (None when it cannot be read: logged, never raised)."""
+        try:
+            last = parse_utc(self.db.get_health_value(LAST_MORNING_KEY))
+            since, first = window_start(last, now)
+            return collect_window(
+                self.db,
+                since=since,
+                now=now,
+                first=first,
+                threshold=threshold,
+                interval_hours=self.settings.scrape_interval_hours,
+                paused=bool(profile is not None and profile.paused),
+            )
+        except Exception as exc:
+            logger.warning("Could not read the health data for the morning message: %s", type(exc).__name__)
+            return None
+
+    def _mark_morning(self, now: datetime) -> None:
+        try:
+            self.db.set_health_value(LAST_MORNING_KEY, utc_iso(now))
+        except Exception as exc:  # the next morning covers a longer window; nothing else changes
+            logger.warning("Could not store the time of the morning message: %s", type(exc).__name__)
+
+    def _summary_llm(self) -> Optional[ChatLLM]:
+        """The chat path for the AI summary: the bot's ``ChatLLM`` (shared caps), else one built for the daemon."""
+        with self._chat_llm_lock:
+            if self.chat_llm is None:
+                self.chat_llm = ChatLLM(self._chat_providers, stop_event=self._shutdown_requested)
+            return self.chat_llm
+
+    def _miss_summary(self, window: WindowStats, profile: Optional[CompiledProfile], threshold: float) -> Optional[str]:
+        counts = window.counts
+        if counts.scored - counts.reached < SUMMARY_MIN_SCORED:
+            return None  # no LLM call for a handful of jobs
+        try:
+            jobs = self.db.get_scored_below(window.since, threshold, SUMMARY_MAX_JOBS)
+        except Exception as exc:
+            logger.warning("Could not read the scored jobs for the summary: %s", type(exc).__name__)
+            return None
+        lang = profile.output_language if profile is not None else None
+        return summarise_misses(self._summary_llm(), jobs, threshold, lang)
+
+    def _send_quiet_report(
+        self, window: Optional[WindowStats], profile: Optional[CompiledProfile], threshold: float, date_str: str
+    ) -> bool:
+        """Send the quiet-day report to every member; True when at least one chunk was delivered."""
+        if window is None:
+            return False
+        try:
+            policy = self._policy(profile)
+            core_cap_on = policy.core_cap is not None
+            chunks = format_quiet_report(
+                window,
+                date_str=date_str,
+                threshold=threshold,
+                core_cap_on=core_cap_on,
+                summary=self._miss_summary(window, profile, threshold),
+                tip=choose_tip(window, threshold, core_cap_on),
+                lang=profile.output_language if profile is not None else None,
+                tz=self.settings.timezone,
+            )
+        except Exception as exc:
+            logger.warning("Could not build the quiet-day report: %s", type(exc).__name__)
+            return False
+        delivered = False
+        for index, chunk in enumerate(chunks):
+            if index:
+                time.sleep(1.0)  # Telegram pacing, as for the digest chunks
+            try:
+                delivered = bool(self.notifier.send_message(chunk)) or delivered
+            except Exception as exc:
+                logger.warning("Could not send the quiet-day report: %s", type(exc).__name__)
+        if not delivered:
+            logger.warning("The quiet-day report was not delivered.")
+        return delivered
 
     def _digest_send(self, sent_count: Any, jobs: int, more: int) -> DigestSend:
         """The ``DigestSend`` of one digest; a notifier double without counts reads as fully delivered."""

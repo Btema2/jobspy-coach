@@ -257,7 +257,6 @@ def test_migration_6_adds_bot_members_and_owner_name_idempotent(tmp_path: Path):
     db_file = tmp_path / "m6.db"
     Database(db_file).init_db()
 
-    assert LATEST == 6
     assert _scalar(db_file, "SELECT name FROM schema_version WHERE version = 6") == "bot_members"
     assert _cols(db_file, "bot_members") == {"user_id", "chat_id", "name", "added_at"}
     assert "paired_name" in _cols(db_file, "bot_state")
@@ -265,9 +264,36 @@ def test_migration_6_adds_bot_members_and_owner_name_idempotent(tmp_path: Path):
     try:
         conn.execute("INSERT INTO bot_members (user_id, chat_id, name, added_at) VALUES (5, 5, 'x', 't')")
         conn.execute("DELETE FROM schema_version WHERE version = 6")
-        assert apply_migrations(conn) == 6
+        assert apply_migrations(conn) == LATEST
         conn.commit()
         # the second run neither drops nor duplicates
         assert conn.execute("SELECT COUNT(*) FROM bot_members").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_migration_7_adds_the_run_log_and_health_state_idempotent(tmp_path: Path):
+    db_file = tmp_path / "m7.db"
+    Database(db_file).init_db()
+
+    assert LATEST == 7
+    assert _scalar(db_file, "SELECT name FROM schema_version WHERE version = 7") == "health_log"
+    assert _cols(db_file, "cycle_log") == {
+        "id", "started_at", "ended_at", "skip_reason", "calls_ok", "calls_empty", "calls_failed",
+        "boards", "new_jobs", "prefiltered", "evaluated", "wow_sent", "ai_state", "error",
+    }
+    assert _cols(db_file, "health_state") == {"key", "value"}
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute(
+            "INSERT INTO cycle_log (started_at, ended_at, ai_state) VALUES ('2026-01-01T00:00:00+00:00', "
+            "'2026-01-01T00:10:00+00:00', 'idle')"
+        )
+        conn.execute("INSERT INTO health_state (key, value) VALUES ('last_morning_at', 'x')")
+        conn.execute("DELETE FROM schema_version WHERE version = 7")
+        assert apply_migrations(conn) == 7
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM cycle_log").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM health_state").fetchone()[0] == 1
     finally:
         conn.close()

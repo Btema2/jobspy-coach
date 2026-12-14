@@ -110,11 +110,13 @@ def format_digest_chunks(
     date_str: str,
     update_notice: Optional[str] = None,
     lang: Optional[str] = None,
+    health_line: Optional[str] = None,
 ) -> List[str]:
+    """The digest as HTML chunks; ``health_line`` (the morning health block) and ``update_notice`` close the last."""
     date_esc = html.escape(date_str or "")
     header = t("digest_header", lang, date=date_esc, count=str(len(jobs)))
     standard_footer = t("digest_footer", lang)
-    final_footer = standard_footer + (update_notice if update_notice else "")
+    final_footer = standard_footer + (health_line or "") + (update_notice if update_notice else "")
 
     chunks = []
     current_chunk = header

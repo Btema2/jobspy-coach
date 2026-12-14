@@ -55,8 +55,9 @@ _PROFILES: Dict[str, Tuple[float, float]] = {
     "turn": (90.0, 150.0),
     "extract": (90.0, 150.0),
     "draft": (CHAT_DRAFT_TIMEOUT_SECONDS, 300.0),
+    "summary": (90.0, 150.0),  # the daily "why most jobs missed" line of the quiet-day report
 }
-CHAT_KINDS = ("chat", "turn", "extract", "draft")
+CHAT_KINDS = ("chat", "turn", "extract", "draft", "summary")
 
 
 class ChatFailure(str, Enum):

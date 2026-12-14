@@ -7,10 +7,17 @@ import time
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Sequence, Tuple
 
+from src.health.records import (
+    CYCLE_LOG_KEEP_DAYS,
+    CycleRecord,
+    boards_to_json,
+    record_from_row,
+    utc_iso,
+)
 from src.storage.migrations import apply_migrations, ensure_column
 from src.storage.models import JobEvaluationResult, JobPosting, ScrapeRun
 
@@ -151,6 +158,26 @@ class QueryKeyRuns:
     empty: int
     failed: int
     new_jobs: int
+
+
+@dataclass(frozen=True)
+class WindowJobCounts:
+    """Jobs of the morning message's window (``since`` up to now); ``backlog`` is the whole unscored queue.
+
+    ``new_jobs``: postings first saved in the window (``dropped`` of them were pre-filtered). ``scored``: rows
+    evaluated in the window, of which ``reached`` scored at or above the digest threshold, ``hard_rejects`` hit
+    a dealbreaker and ``not_core`` were flagged as not a core role. ``already_sent``: WOW alerts and digest
+    items sent in the window.
+    """
+
+    new_jobs: int
+    dropped: int
+    scored: int
+    reached: int
+    hard_rejects: int
+    not_core: int
+    already_sent: int
+    backlog: int
 
 
 def _opt_bool(val: Any) -> Optional[bool]:
@@ -823,6 +850,127 @@ class Database:
                 "digest_sent": digest,
                 "pending_digest": pending_digest
             }
+
+    # ----- run log and health state (the morning message and the health alerts) -----
+
+    def record_cycle(self, record: CycleRecord, keep_days: int = CYCLE_LOG_KEEP_DAYS) -> None:
+        """Store one daemon cycle and drop rows older than ``keep_days`` (one transaction)."""
+        cutoff = utc_iso(datetime.now(timezone.utc) - timedelta(days=keep_days))
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO cycle_log (
+                    started_at, ended_at, skip_reason, calls_ok, calls_empty, calls_failed, boards,
+                    new_jobs, prefiltered, evaluated, wow_sent, ai_state, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    utc_iso(record.started_at), utc_iso(record.ended_at), record.skip_reason,
+                    record.calls_ok, record.calls_empty, record.calls_failed, boards_to_json(record.boards),
+                    record.new_jobs, record.prefiltered, record.evaluated, record.wow_sent, record.ai_state,
+                    record.error,
+                ),
+            )
+            conn.execute("DELETE FROM cycle_log WHERE datetime(started_at) < datetime(?)", (cutoff,))
+
+    def _read_cycles(self, where: str, params: tuple, order: str, limit: Optional[int] = None) -> List[CycleRecord]:
+        sql = f"SELECT * FROM cycle_log WHERE {where} ORDER BY datetime(started_at) {order}, id {order}"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        with self._get_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        records = (record_from_row(dict(r)) for r in rows)
+        return [r for r in records if r is not None]
+
+    def get_cycles_since(self, since: datetime) -> List[CycleRecord]:
+        """Cycles that started at or after ``since``, oldest first."""
+        return self._read_cycles("datetime(started_at) >= datetime(?)", (utc_iso(since),), "ASC")
+
+    def get_last_cycle_before(self, moment: datetime) -> Optional[CycleRecord]:
+        """The newest cycle that started before ``moment`` (None when there is none)."""
+        rows = self._read_cycles("datetime(started_at) < datetime(?)", (utc_iso(moment),), "DESC", limit=1)
+        return rows[0] if rows else None
+
+    def get_health_value(self, key: str) -> Optional[str]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT value FROM health_state WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_health_value(self, key: str, value: str) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO health_state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def get_window_job_counts(self, since: datetime, threshold: float) -> WindowJobCounts:
+        """The job counts of the morning message's window (see ``WindowJobCounts``)."""
+        start = utc_iso(since)
+        in_window = "datetime({col}) >= datetime(:since)"
+        scored = f"eval_status = 'evaluated' AND {in_window.format(col='evaluated_at')}"
+        with self._get_connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN {in_window.format(col='created_at')} THEN 1 ELSE 0 END) AS new_jobs,
+                    SUM(CASE WHEN {in_window.format(col='created_at')} AND pre_filtered = 1 THEN 1 ELSE 0 END)
+                        AS dropped,
+                    SUM(CASE WHEN {scored} THEN 1 ELSE 0 END) AS scored,
+                    SUM(CASE WHEN {scored} AND eval_score >= :threshold THEN 1 ELSE 0 END) AS reached,
+                    SUM(CASE WHEN {scored} AND eval_hard_reject = 1 THEN 1 ELSE 0 END) AS hard_rejects,
+                    SUM(CASE WHEN {scored} AND eval_is_core_role = 0 THEN 1 ELSE 0 END) AS not_core,
+                    SUM(CASE WHEN instant_sent_at IS NOT NULL AND {in_window.format(col='instant_sent_at')}
+                             THEN 1 ELSE 0 END)
+                    + SUM(CASE WHEN digest_sent_at IS NOT NULL AND {in_window.format(col='digest_sent_at')}
+                             THEN 1 ELSE 0 END) AS already_sent,
+                    SUM(CASE WHEN eval_status = 'unprocessed' AND pre_filtered = 0 THEN 1 ELSE 0 END) AS backlog
+                FROM jobs
+                """,
+                {"since": start, "threshold": threshold},
+            ).fetchone()
+        values = {key: int(row[key] or 0) for key in row.keys()}
+        return WindowJobCounts(**values)
+
+    def get_drop_breakdown(self, since: datetime) -> List[Tuple[Optional[str], Optional[str], int]]:
+        """``(rule_key, reason, count)`` of the postings pre-filtered in the window."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT pre_filter_rule, pre_filter_reason, COUNT(*) AS n FROM jobs
+                WHERE pre_filtered = 1 AND datetime(created_at) >= datetime(?)
+                GROUP BY pre_filter_rule, pre_filter_reason
+                """,
+                (utc_iso(since),),
+            ).fetchall()
+        return [(r["pre_filter_rule"], r["pre_filter_reason"], int(r["n"])) for r in rows]
+
+    def get_closest_misses(self, since: datetime, limit: int = 3) -> List[JobPosting]:
+        """The best-scored jobs of the window that were dismissed for scoring below the digest threshold."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE eval_status = 'evaluated' AND notification_status = 'dismissed'
+                  AND datetime(evaluated_at) >= datetime(?)
+                ORDER BY eval_score DESC, id ASC LIMIT ?
+                """,
+                (utc_iso(since), limit),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def get_scored_below(self, since: datetime, threshold: float, limit: int) -> List[JobPosting]:
+        """Jobs evaluated in the window that scored below ``threshold``, best first (input of the AI summary)."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE eval_status = 'evaluated' AND eval_score < ? AND datetime(evaluated_at) >= datetime(?)
+                ORDER BY eval_score DESC, id ASC LIMIT ?
+                """,
+                (threshold, utc_iso(since), limit),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
 
     def _row_to_job(self, row: sqlite3.Row) -> JobPosting:
         return JobPosting(
