@@ -184,6 +184,39 @@ def _opt_bool(val: Any) -> Optional[bool]:
     return None if val is None else bool(val)
 
 
+def _opt_str(val: Any) -> Optional[str]:
+    return val if isinstance(val, str) else None
+
+
+def _json_list(val: Any) -> List[Any]:
+    """A stored JSON list; NULL, damaged JSON or another JSON type read as ``[]``."""
+    if not val:
+        return []
+    try:
+        decoded = json.loads(val)
+    except (TypeError, ValueError):
+        return []
+    return decoded if isinstance(decoded, list) else []
+
+
+def _fact_dicts(items: Any) -> List[Dict[str, Any]]:
+    """Required-language facts (pydantic models or dicts) as plain dicts."""
+    out: List[Dict[str, Any]] = []
+    for item in items if isinstance(items, list) else []:
+        if hasattr(item, "model_dump"):
+            out.append(item.model_dump())
+        elif isinstance(item, dict):
+            out.append(dict(item))
+    return out
+
+
+# Verdict and cause columns ``apply_rebucket`` may write (a whitelist: the names go into the SQL text).
+REBUCKET_COLUMNS = (
+    "eval_location_verdict", "eval_location_reason", "eval_language_verdict", "eval_language_checks",
+    "eval_reject_cause",
+)
+
+
 def _parse_dt(val: Any) -> Optional[datetime]:
     if not val:
         return None
@@ -391,6 +424,19 @@ class Database:
             return None if value is None else int(bool(value))
 
         raw_score = getattr(eval_result, "raw_score", None)
+        # Facts exist only in fact mode (a work mode set); verdicts and the cause are written every time, so a
+        # new evaluation never keeps an old one's values.
+        work_mode = _opt_str(getattr(eval_result, "work_mode", None))
+        languages = (
+            json.dumps(_fact_dicts(getattr(eval_result, "required_languages", None)), ensure_ascii=False)
+            if work_mode is not None else None
+        )
+        language_verdict = _opt_str(getattr(eval_result, "language_verdict", None))
+        checks = getattr(eval_result, "language_checks", None)
+        checks_json = (
+            json.dumps([c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else [], ensure_ascii=False)
+            if language_verdict is not None else None
+        )
         with self._get_connection() as conn:
             conn.execute("""
             UPDATE jobs SET
@@ -407,6 +453,14 @@ class Database:
                 eval_is_core_role = ?,
                 eval_bonus_flag = ?,
                 eval_hard_reject = ?,
+                eval_work_mode = ?,
+                eval_office_city = ?,
+                eval_required_languages = ?,
+                eval_location_verdict = ?,
+                eval_location_reason = ?,
+                eval_language_verdict = ?,
+                eval_language_checks = ?,
+                eval_reject_cause = ?,
                 notification_status = COALESCE(?, notification_status),
                 evaluated_at = ?,
                 updated_at = ?
@@ -421,6 +475,14 @@ class Database:
                 _opt_int(getattr(eval_result, "is_core_role", None)),
                 _opt_int(getattr(eval_result, "matches_bonus_criteria", None)),
                 _opt_int(getattr(eval_result, "hard_reject", None)),
+                work_mode,
+                _opt_str(getattr(eval_result, "office_city", None)) if work_mode is not None else None,
+                languages,
+                _opt_str(getattr(eval_result, "location_verdict", None)),
+                _opt_str(getattr(eval_result, "location_reason", None)),
+                language_verdict,
+                checks_json,
+                _opt_str(getattr(eval_result, "reject_cause", None)),
                 notification_status,
                 now_str, now_str, job_id
             ))
@@ -721,14 +783,15 @@ class Database:
                 conn.execute("UPDATE jobs SET dedup_hash = ? WHERE id = ?", (new_hash, job_id))
             return stats
 
-    def get_recent_prefiltered(self, limit: int = 20) -> List[DroppedJob]:
-        """The newest pre-filtered postings, newest first."""
+    def get_recent_prefiltered(self, limit: int = 20, days: Optional[int] = None) -> List[DroppedJob]:
+        """The newest pre-filtered postings, newest first (with ``days``: only those created within it)."""
+        sql = "SELECT id, title, company, site, pre_filter_reason, pre_filter_rule, created_at FROM jobs WHERE pre_filtered = 1"
+        params: List[Any] = []
+        if days is not None:
+            sql += " AND datetime(created_at) >= datetime('now', '-' || ? || ' days')"
+            params.append(days)
         with self._get_connection() as conn:
-            rows = conn.execute(
-                "SELECT id, title, company, site, pre_filter_reason, pre_filter_rule, created_at "
-                "FROM jobs WHERE pre_filtered = 1 ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
         return [
             DroppedJob(
                 id=r["id"], title=r["title"], company=r["company"], site=r["site"],
@@ -811,25 +874,56 @@ class Database:
                 (max_age_days,),
             ).fetchone()[0]
 
-    def apply_rebucket(self, changes: Sequence[Tuple[int, float, str]]) -> int:
-        """Write ``(id, score, notification_status)`` changes in one transaction; returns rows updated.
+    def apply_rebucket(self, changes: Sequence[Tuple[Any, ...]]) -> int:
+        """Write ``(id, score, notification_status[, columns])`` changes in one transaction; returns rows updated.
 
-        ``eval_is_wow`` is cleared (a re-bucketed row never sends an instant alert) and the status guard in
-        the ``WHERE`` keeps rows that were alerted or expired meanwhile untouched.
+        ``columns`` (optional) maps verdict and cause columns (``REBUCKET_COLUMNS``) to their new values (the
+        language checks as a list, written as JSON; None writes NULL). ``eval_is_wow`` is cleared (a
+        re-bucketed row never sends an instant alert) and the status guard in the ``WHERE`` keeps rows that
+        were alerted or expired meanwhile untouched. The extracted facts are never changed here.
         """
         if not changes:
             return 0
+        prepared = []
+        for change in changes:
+            job_id, score, status = change[:3]
+            columns: Dict[str, Any] = dict(change[3]) if len(change) > 3 and change[3] else {}
+            unknown = [name for name in columns if name not in REBUCKET_COLUMNS]
+            if unknown:
+                raise ValueError(f"apply_rebucket cannot write {len(unknown)} unknown column(s)")
+            if columns.get("eval_language_checks") is not None:
+                columns["eval_language_checks"] = json.dumps(columns["eval_language_checks"], ensure_ascii=False)
+            prepared.append((job_id, score, status, columns))
         now_str = datetime.now(timezone.utc).isoformat()
         updated = 0
         with self._get_connection() as conn:
-            for job_id, score, status in changes:
+            for job_id, score, status, columns in prepared:
+                extra = "".join(f", {name} = ?" for name in columns)
                 updated += conn.execute(
-                    """UPDATE jobs SET eval_score = ?, notification_status = ?, eval_is_wow = 0, updated_at = ?
+                    f"""UPDATE jobs SET eval_score = ?, notification_status = ?, eval_is_wow = 0, updated_at = ?{extra}
                     WHERE id = ? AND eval_status = 'evaluated' AND notification_status IN ('pending', 'dismissed')""",
-                    (score, status, now_str, job_id),
+                    (score, status, now_str, *columns.values(), job_id),
                 ).rowcount
             conn.commit()
         return updated
+
+    def get_recent_rejects(self, days: int = 7, limit: int = 500) -> List[JobPosting]:
+        """Hard rejects evaluated within ``days``, newest first: rows with a stored reject cause, and rows from
+        before causes were stored (no cause, no facts) flagged as a hard reject or scored at or below 2.0
+        (``scoring.stored_reject_cause`` names their cause)."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE eval_status = 'evaluated'
+                  AND datetime(evaluated_at) >= datetime('now', '-' || ? || ' days')
+                  AND (eval_reject_cause IS NOT NULL
+                       OR (eval_work_mode IS NULL AND (eval_hard_reject = 1 OR eval_score <= 2.0)))
+                ORDER BY datetime(evaluated_at) DESC, id DESC LIMIT ?
+                """,
+                (days, limit),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
 
     def get_stats(self, pending_threshold: float = 6.0) -> Dict[str, int]:
         with self._get_connection() as conn:
@@ -1010,6 +1104,14 @@ class Database:
             eval_is_core_role=_opt_bool(row["eval_is_core_role"]),
             eval_bonus_flag=_opt_bool(row["eval_bonus_flag"]),
             eval_hard_reject=_opt_bool(row["eval_hard_reject"]),
+            eval_work_mode=row["eval_work_mode"],
+            eval_office_city=row["eval_office_city"],
+            eval_required_languages=_json_list(row["eval_required_languages"]),
+            eval_location_verdict=row["eval_location_verdict"],
+            eval_location_reason=row["eval_location_reason"],
+            eval_language_verdict=row["eval_language_verdict"],
+            eval_language_checks=_json_list(row["eval_language_checks"]),
+            eval_reject_cause=row["eval_reject_cause"],
             source_query=row["source_query"],
             remote_status=row["remote_status"] or "unverified",
             notification_status=row["notification_status"],
