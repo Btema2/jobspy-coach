@@ -112,7 +112,7 @@ def test_city_key_canonical_and_unknown():
     assert city_key("  Lyon ") == "lyon"
     assert city_key("Coimbra (Hybrid)") == "coimbra"
     assert city_key("Lisbon") != city_key("Porto")
-    assert city_key("Masovian Voivodeship") == "masovian"  # a province alone: the word is removed
+    assert city_key("Pomeranian Voivodeship") == "pomeranian"  # a province alone: the word is removed
     assert city_key("Wrocław woj. dolnośląskie") == "wroclaw"  # a province after the city is cut off
 
 
@@ -131,6 +131,8 @@ def test_city_key_canonical_and_unknown():
         ("Lisbon Metropolitan Area", "Lisbon"),
         ("Wrocław, woj. dolnośląskie", "Wrocław"),
         ("Łódź woj. łódzkie", "Łódź"),
+        ("Gdańsk, Pomorskie, Poland", "Gdańsk"),
+        ("Gdańsk woj. pomorskie", "Gdańsk"),
         ("New York, NY, United States", "New York"),
         ("  Coimbra  ", "Coimbra"),
     ],
@@ -144,7 +146,7 @@ def test_job_city(location, expected):
     [
         None, "", "   ", "Portugal", "Germany", "Deutschland", "Remote", "remote", "Anywhere", "Worldwide",
         "Europe", "EMEA", "EU", "Remote, Portugal", "Fully remote", "Home office", "North America",
-        "woj. mazowieckie, Poland", "Masovian Voivodeship, Poland", "(Remote)",
+        "woj. pomorskie, Poland", "Pomeranian Voivodeship, Poland", "(Remote)",
     ],
 )
 def test_job_city_none_for_countries_regions_and_remote(location):
@@ -167,6 +169,8 @@ def test_job_city_none_for_countries_regions_and_remote(location):
         ("New York, NY, United States", "usa"),
         ("Greater Munich Metropolitan Area", "germany"),  # through the city table
         ("Wrocław, woj. dolnośląskie", "poland"),
+        ("Gdańsk, Pomorskie, Poland", "poland"),
+        ("Gdańsk woj. pomorskie", "poland"),  # through the city table
         ("Wien", "austria"),
         ("Cracow", "poland"),
         ("Lisboa", "portugal"),

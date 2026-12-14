@@ -41,8 +41,8 @@ def test_jobspy_scraper_per_board_isolation(monkeypatch):
                 "job_url": "https://indeed.com/view/100?utm=1",
                 "title": "Executive Coach",
                 "company": "Leadership Lab",
-                "location": "Warsaw, Poland",
-                "description": "Corporate coaching role in Warsaw.",
+                "location": "Lisbon, Portugal",
+                "description": "Corporate coaching role in Lisbon.",
                 "is_remote": False,
                 "date_posted": "2026-10-15"
             }])
@@ -55,9 +55,9 @@ def test_jobspy_scraper_per_board_isolation(monkeypatch):
     query = SearchQuery(
         query_id="Q-TEST",
         search_term="Executive Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin", "indeed"],
-        country_code="poland"
+        country_code="portugal"
     )
 
     results = scraper.scrape_query(query)
@@ -82,8 +82,8 @@ def test_jobspy_scraper_retries_transient_failures(monkeypatch):
             "job_url": "https://indeed.com/view/200",
             "title": "Corporate Coach",
             "company": "Leadership Lab",
-            "location": "Warsaw, Poland",
-            "description": "Corporate coaching role in Warsaw.",
+            "location": "Lisbon, Portugal",
+            "description": "Corporate coaching role in Lisbon.",
             "is_remote": False,
             "date_posted": "2026-10-15"
         }])
@@ -96,9 +96,9 @@ def test_jobspy_scraper_retries_transient_failures(monkeypatch):
     query = SearchQuery(
         query_id="Q-TEST",
         search_term="Corporate Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["indeed"],
-        country_code="poland"
+        country_code="portugal"
     )
 
     results = scraper.scrape_board("indeed", query)
@@ -120,7 +120,7 @@ def test_jobspy_scraper_canonicalizes_urls_and_applies_prefilter(monkeypatch):
                 "job_url_direct": "https://company.com/apply/12345?source=linkedin",
                 "title": "Executive Leadership Coach",
                 "company": "Global Talent Partners Sp. z o.o.",
-                "location": "Warsaw, Poland",
+                "location": "Lisbon, Portugal",
                 "description": (
                     "We are seeking an experienced Executive Leadership Coach to mentor top-tier "
                     "business leaders across the European region. The ideal candidate will design "
@@ -141,8 +141,8 @@ def test_jobspy_scraper_canonicalizes_urls_and_applies_prefilter(monkeypatch):
                 "job_url": "https://linkedin.com/jobs/view/67890?trackingId=sports_tk",
                 "job_url_direct": None,
                 "title": "Head Football & Fitness Coach",
-                "company": "Warsaw Athletic Academy",
-                "location": "Warsaw, Poland",
+                "company": "Lisbon Athletic Academy",
+                "location": "Lisbon, Portugal",
                 "description": (
                     "Join our elite sports club as Head Football & Fitness Coach. You will oversee daily "
                     "pitch drills, conditioning programs, match tactics, and athletic physical training "
@@ -158,7 +158,7 @@ def test_jobspy_scraper_canonicalizes_urls_and_applies_prefilter(monkeypatch):
                 "job_url": "https://linkedin.com/jobs/view/11111?utm_source=feed",
                 "title": "Business Coach",
                 "company": "Tiny Agency",
-                "location": "Warsaw, Poland",
+                "location": "Lisbon, Portugal",
                 "description": "Short stub description.",
                 "is_remote": True,
                 "date_posted": "2026-10-15"
@@ -171,9 +171,9 @@ def test_jobspy_scraper_canonicalizes_urls_and_applies_prefilter(monkeypatch):
     query = SearchQuery(
         query_id="Q-TEST-PREFILTER",
         search_term="Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin"],
-        country_code="poland"
+        country_code="portugal"
     )
 
     results = scraper.scrape_board("linkedin", query)
@@ -241,16 +241,16 @@ def test_jobspy_scraper_nan_and_missing_handling(monkeypatch):
     query = SearchQuery(
         query_id="Q-NAN-TEST",
         search_term="Coach",
-        location="Warsaw, Poland",
+        location="Lisbon, Portugal",
         site_names=["indeed"],
-        country_code="poland",
+        country_code="portugal",
     )
 
     results = scraper.scrape_board("indeed", query)
     assert len(results) == 1
     job = results[0]
     assert job.title == "Corporate Coach"
-    assert job.location == "Warsaw, Poland"  # Fell back to query.location, NOT 'nan'
+    assert job.location == "Lisbon, Portugal"  # Fell back to query.location, NOT 'nan'
     assert job.company == ""  # Cleaned from np.nan to '', NOT 'nan'
     assert job.description == ""  # Cleaned from np.nan to '', NOT 'nan'
     assert job.job_type is None
@@ -278,9 +278,9 @@ def test_jobspy_scraper_inter_board_jitter(monkeypatch):
     query = SearchQuery(
         query_id="Q-MULTI-BOARD",
         search_term="Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin", "indeed", "glassdoor"],
-        country_code="poland",
+        country_code="portugal",
     )
 
     results = scraper.scrape_query(query)
@@ -301,7 +301,7 @@ def test_jobspy_scraper_empty_and_invalid_data(monkeypatch):
     query = SearchQuery(
         query_id="Q-EMPTY",
         search_term="Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin"]
     )
     assert scraper.scrape_board("linkedin", query) == []
@@ -318,7 +318,7 @@ def test_jobspy_scraper_exhausted_retries_returns_empty(monkeypatch):
     query = SearchQuery(
         query_id="Q-FAIL",
         search_term="Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin"]
     )
     # Should attempt 3 times, fail gracefully, return []
@@ -332,7 +332,7 @@ def test_query_catalog_and_cycle(monkeypatch):
     scraper.scrape_query = mock_scrape_query
 
     queries = [
-        SearchQuery(query_id="Q1", search_term="Coach", location="Warsaw", site_names=["indeed"]),
+        SearchQuery(query_id="Q1", search_term="Coach", location="Lisbon", site_names=["indeed"]),
         SearchQuery(query_id="Q2", search_term="Trainer", location="Krakow", site_names=["glassdoor"]),
     ]
     res = scraper.run_scraping_cycle(queries)
@@ -348,13 +348,13 @@ def test_jobspy_scraper_without_prefilter(monkeypatch):
             "job_url": "https://linkedin.com/jobs/view/9999",
             "title": "Football Coach",
             "company": "FC Club",
-            "location": "Warsaw",
+            "location": "Lisbon",
             "description": "Short"
         }])
 
     monkeypatch.setattr("jobspy.scrape_jobs", mock_scrape_jobs)
     scraper = JobSpyScraper(jitter_min=0.0, jitter_max=0.0, apply_prefilter=False)
-    query = SearchQuery(query_id="Q-NO-PF", search_term="Coach", location="Warsaw", site_names=["linkedin"])
+    query = SearchQuery(query_id="Q-NO-PF", search_term="Coach", location="Lisbon", site_names=["linkedin"])
     postings = scraper.scrape_board("linkedin", query)
     assert len(postings) == 1
     assert postings[0].pre_filtered is False
@@ -370,7 +370,7 @@ def test_jobspy_scraper_corrupted_salary(monkeypatch):
             "job_url": "https://indeed.com/view/777",
             "title": "Executive Coach",
             "company": "Corp",
-            "location": "Warsaw",
+            "location": "Lisbon",
             "description": "Leadership coaching role with executives.",
             "min_amount": "invalid-salary-string",
             "max_amount": "invalid-salary-string"
@@ -378,7 +378,7 @@ def test_jobspy_scraper_corrupted_salary(monkeypatch):
 
     monkeypatch.setattr("jobspy.scrape_jobs", mock_scrape_jobs)
     scraper = JobSpyScraper(jitter_min=0.0, jitter_max=0.0)
-    query = SearchQuery(query_id="Q-SALARY", search_term="Coach", location="Warsaw", site_names=["indeed"], country_code="poland")
+    query = SearchQuery(query_id="Q-SALARY", search_term="Coach", location="Lisbon", site_names=["indeed"], country_code="portugal")
     results = scraper.scrape_board("indeed", query)
     assert len(results) == 1
     assert results[0].salary_min is None
@@ -402,9 +402,9 @@ def test_jobspy_scraper_enabled_boards_filter(monkeypatch):
     query = SearchQuery(
         query_id="Q-TEST-FILTER",
         search_term="Executive Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin", "indeed"],
-        country_code="poland",
+        country_code="portugal",
     )
 
     # Calling scrape_board on non-enabled board (linkedin) returns [] without calling scrape_jobs
@@ -419,7 +419,7 @@ def test_jobspy_scraper_enabled_boards_filter(monkeypatch):
         "job_url": "https://indeed.com/view/100",
         "title": "Executive Coach",
         "company": "Corp",
-        "location": "Warsaw",
+        "location": "Lisbon",
         "description": "Coaching executives",
     }])
     res_ind = scraper.scrape_board("indeed", query)
@@ -436,9 +436,9 @@ def test_jobspy_scraper_passes_proxies(monkeypatch):
     query = SearchQuery(
         query_id="Q-TEST-PROXY",
         search_term="Executive Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["indeed"],
-        country_code="poland",
+        country_code="portugal",
     )
 
     scraper.scrape_board("indeed", query)
@@ -465,9 +465,9 @@ def test_jobspy_scraper_linkedin_pacing(monkeypatch):
     query = SearchQuery(
         query_id="Q-PACING",
         search_term="Executive Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin"],
-        country_code="poland",
+        country_code="portugal",
     )
 
     # First call: elapsed since 0 is large -> no pacing sleep
@@ -501,7 +501,7 @@ def test_jobspy_scraper_passes_fetch_description(monkeypatch):
     query = SearchQuery(
         query_id="Q-TEST-FETCH-DESC",
         search_term="Executive Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin"],
     )
 

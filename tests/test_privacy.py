@@ -42,10 +42,30 @@ def test_tracked_files_have_no_machine_specific_paths_or_users():
     assert not offenders, "Machine-specific identifiers in tracked files:\n" + "\n".join(offenders)
 
 
+# Lowercase sha256 digests of a home region's and its capital's tokens (both spellings each), so they are not
+# spelled out in tracked files: tests, the README and .env.example use neutral places only.
+HOME_REGION_DIGESTS = {
+    "d488c170e99aa6a388b9bcc660e5156e093ccc193c1458fb4b7731c193497023",
+    "16d796e266fedd50b30c8157d04364b347ace9d1c56808c5f992ef34b9fc69f5",
+    "9fbaf5bf9f7b720a51130d616c21bb12447b6e3e69bd023638700b05ff2aed5d",
+    "dd2eebf09670f97b4af9086aa1993147033fcdc526c9645ec349b2f47eaec164",
+}
+
+
+def _token_digests(text: str) -> set:
+    return {hashlib.sha256(t.lower().encode("utf-8")).hexdigest() for t in re.findall(r"[A-Za-z]+", text)}
+
+
 def test_env_example_has_neutral_timezone():
     text = (ROOT / ".env.example").read_text(encoding="utf-8")
     assert "TIMEZONE=UTC" in text
-    assert "Warsaw" not in text
+    assert not _token_digests(text) & HOME_REGION_DIGESTS
+
+
+def test_tests_use_neutral_places():
+    offenders = [rel for rel, text in _tracked_text_files()
+                 if rel.startswith("tests/") and _token_digests(text) & HOME_REGION_DIGESTS]
+    assert not offenders, f"tests name a home region or city (use neutral places): {offenders}"
 
 
 # Lowercase sha256 digests of real organisation/borough tokens, so the names are not spelled out in tracked files.
@@ -59,7 +79,7 @@ FORBIDDEN_TOKEN_DIGESTS = {
 
 def test_readme_and_dedup_fixtures_carry_no_real_org_or_home_city_examples():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "Warsaw" not in readme, "README.md contains 'Warsaw'"
+    assert not _token_digests(readme) & HOME_REGION_DIGESTS, "README.md names a home region or city"
     for rel in ("README.md", "tests/test_dedup.py"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         tokens = re.findall(r"[A-Za-z]+", text)

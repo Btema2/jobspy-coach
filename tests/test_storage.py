@@ -7,13 +7,13 @@ from src.storage.models import JobPosting, JobEvaluationResult
 
 def test_compute_dedup_hash_normalization():
     # Identical after normalizing casing, corporate suffixes and whitespace
-    h1 = compute_dedup_hash("Allegro Sp. z o.o.", "Executive Coach ", "Warsaw, Poland")
-    h2 = compute_dedup_hash("allegro", "executive coach", "warsaw, poland")
-    h3 = compute_dedup_hash("Allegro LLC", "EXECUTIVE  COACH", "WARSAW,  POLAND")
+    h1 = compute_dedup_hash("Allegro Sp. z o.o.", "Executive Coach ", "Lisbon, Portugal")
+    h2 = compute_dedup_hash("allegro", "executive coach", "lisbon, portugal")
+    h3 = compute_dedup_hash("Allegro LLC", "EXECUTIVE  COACH", "LISBON,  PORTUGAL")
     assert h1 == h2 == h3
 
     # Different title should produce different hash
-    h_other = compute_dedup_hash("Allegro", "Career Coach", "Warsaw")
+    h_other = compute_dedup_hash("Allegro", "Career Coach", "Lisbon")
     assert h1 != h_other
 
 
@@ -125,13 +125,13 @@ def test_database_pending_digest_jobs(tmp_path: Path):
 
     # Job 1: Score 8.0, pending -> should appear in digest
     j1 = JobPosting(
-        dedup_hash=compute_dedup_hash("Comp A", "Career Coach", "Warsaw"),
+        dedup_hash=compute_dedup_hash("Comp A", "Career Coach", "Lisbon"),
         site="indeed",
         job_url="https://indeed.com/view/1",
         title="Career Coach",
         company="Comp A",
-        location="Warsaw",
-        description="Career coaching role in Warsaw.",
+        location="Lisbon",
+        description="Career coaching role in Lisbon.",
         is_remote=False,
     )
     id1, _ = db.save_job(j1)
@@ -187,12 +187,12 @@ def test_database_expire_stale_pending_jobs(tmp_path: Path):
     db.init_db()
 
     job = JobPosting(
-        dedup_hash=compute_dedup_hash("Old Co", "Coach", "Warsaw"),
+        dedup_hash=compute_dedup_hash("Old Co", "Coach", "Lisbon"),
         site="indeed",
         job_url="https://indeed.com/old",
         title="Coach",
         company="Old Co",
-        location="Warsaw",
+        location="Lisbon",
         description="Old vacancy description for testing expiration.",
         eval_status="evaluated",
         notification_status="pending",

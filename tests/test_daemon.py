@@ -82,8 +82,8 @@ def test_daemon_evaluate_transient_error_leaves_unprocessed(tmp_path):
         job_url="https://indeed.com/transient",
         title="Career Coach",
         company="Company",
-        location="Warsaw",
-        description="Career coaching role in Warsaw.",
+        location="Lisbon",
+        description="Career coaching role in Lisbon.",
     )
     job_id, _ = daemon.db.save_job(job)
 
@@ -108,8 +108,8 @@ def test_daemon_daily_digest_expires_stale_jobs(tmp_path):
         job_url="https://indeed.com/stale",
         title="Stale Coach",
         company="Old Corp",
-        location="Warsaw",
-        description="Stale coaching vacancy in Warsaw.",
+        location="Lisbon",
+        description="Stale coaching vacancy in Lisbon.",
         eval_status="evaluated",
         eval_score=7.5,
         notification_status="pending",
@@ -142,7 +142,7 @@ def test_daemon_evaluate_permanent_failure_marks_failed(tmp_path):
         job_url="https://linkedin.com/fail",
         title="Leadership Trainer",
         company="Company X",
-        location="Warsaw",
+        location="Lisbon",
         description="Leadership training role.",
     )
     daemon.db.save_job(job)
@@ -174,7 +174,7 @@ def test_daemon_daily_digest_sends_and_marks_sent(monkeypatch, tmp_path):
         job_url="https://indeed.com/ok",
         title="Agile Coach",
         company="Agile Corp",
-        location="Warsaw",
+        location="Lisbon",
         description="Agile coaching role description.",
         eval_status="evaluated",
         eval_score=8.0,
@@ -244,7 +244,7 @@ def test_daemon_pipeline_scrape_board_failure_recorded(tmp_path):
     test_query = SearchQuery(
         query_id="Q-ERR",
         search_term="Career Coach",
-        location="Warsaw",
+        location="Lisbon",
         site_names=["linkedin"],
     )
     new_jobs, wow_sent = daemon.run_pipeline_cycle(queries=[test_query], dry_run=False)
@@ -281,7 +281,7 @@ def test_daemon_evaluate_unprocessed_dry_run(tmp_path):
         job_url="https://indeed.com/eval_dry",
         title="Senior Coach",
         company="Company A",
-        location="Warsaw",
+        location="Lisbon",
         description="Senior coaching role description.",
     )
     daemon.db.save_job(job)
@@ -313,7 +313,7 @@ def test_daemon_evaluate_unprocessed_httpx_status_errors(tmp_path):
         job_url="https://indeed.com/429",
         title="Coach 429",
         company="Company 429",
-        location="Warsaw",
+        location="Lisbon",
         description="Coaching role description.",
     )
     daemon.db.save_job(job1)
@@ -377,8 +377,8 @@ def test_daemon_pipeline_cycle_jitter_delay(monkeypatch, tmp_path):
         scraper=mock_scraper,
     )
 
-    q1 = SearchQuery(query_id="Q1", search_term="Coach", location="Warsaw", site_names=["indeed", "linkedin"])
-    q2 = SearchQuery(query_id="Q2", search_term="Trainer", location="Warsaw", site_names=["indeed"])
+    q1 = SearchQuery(query_id="Q1", search_term="Coach", location="Lisbon", site_names=["indeed", "linkedin"])
+    q2 = SearchQuery(query_id="Q2", search_term="Trainer", location="Lisbon", site_names=["indeed"])
 
     daemon.run_pipeline_cycle(queries=[q1, q2], dry_run=True)
 
@@ -432,7 +432,7 @@ def test_daemon_evaluate_unprocessed_immediate_dismissal(tmp_path):
         job_url="https://indeed.com/low",
         title="Junior Sourcer",
         company="Co",
-        location="Warsaw",
+        location="Lisbon",
         description="Coaching sourcers.",
     )
     job_high = JobPosting(
@@ -441,7 +441,7 @@ def test_daemon_evaluate_unprocessed_immediate_dismissal(tmp_path):
         job_url="https://indeed.com/high",
         title="Executive Coach",
         company="Co",
-        location="Warsaw",
+        location="Lisbon",
         description="Executive coaching.",
     )
 
@@ -490,7 +490,7 @@ def test_daemon_daily_digest_includes_update_notice(monkeypatch, tmp_path):
         job_url="https://indeed.com/update",
         title="Agile Coach",
         company="Agile Corp",
-        location="Warsaw",
+        location="Lisbon",
         description="Agile coaching role description.",
         eval_status="evaluated",
         eval_score=8.0,
@@ -534,7 +534,7 @@ def test_daemon_daily_digest_no_update_notice_when_latest(monkeypatch, tmp_path)
         job_url="https://indeed.com/latest",
         title="Agile Coach",
         company="Agile Corp",
-        location="Warsaw",
+        location="Lisbon",
         description="Agile coaching role description.",
         eval_status="evaluated",
         eval_score=8.0,
