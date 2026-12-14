@@ -32,7 +32,8 @@ from src.bot.countries import CountryMatch, resolve_country
 from src.bot.privacy import mask_personal_data
 from src.bot.render import chunk_html, esc
 from src.bot.updates import OutgoingMessage
-from src.evaluator.rubric import sanitize_profile_text
+from src.evaluator.places import city_key
+from src.evaluator.rubric import LANGUAGE_NAMES, sanitize_profile_text
 from src.filters.seniority import SENIORITY_LEVELS
 from src.profile.errors import ProfileValidationError
 from src.profile.ops import (
@@ -267,17 +268,22 @@ class CandidateLanguageItem(BaseModel):
     level: LanguageLevel
 
 
+# The schema bounds of the preference lists are twice the profile limits: a list a little over a limit parses and
+# ``_convert`` reports it as a problem (an interview then asks the question again); a runaway list is refused.
+_SCHEMA_LIST_FACTOR = 2
+
+
 class SetCandidateLanguagesOp(BaseModel):
     model_config = _STRICT
     op: Literal["set_candidate_languages"]
-    languages: List[CandidateLanguageItem] = Field(max_length=MAX_CANDIDATE_LANGUAGES)
+    languages: List[CandidateLanguageItem] = Field(max_length=_SCHEMA_LIST_FACTOR * MAX_CANDIDATE_LANGUAGES)
 
 
 class SetWorkLocationsOp(BaseModel):
     model_config = _STRICT
     op: Literal["set_work_locations"]
-    hybrid_onsite_cities: List[Name] = Field(max_length=MAX_WORK_CITIES)
-    remote_countries: List[Name] = Field(max_length=MAX_REMOTE_COUNTRIES)
+    hybrid_onsite_cities: List[Name] = Field(max_length=_SCHEMA_LIST_FACTOR * MAX_WORK_CITIES)
+    remote_countries: List[Name] = Field(max_length=_SCHEMA_LIST_FACTOR * MAX_REMOTE_COUNTRIES)
     unknown_mode: UnknownMode = "check"
 
 
@@ -414,10 +420,48 @@ def _modify_market_ops(op: ModifyMarketOp, work: ProfileSnapshot, problems: List
 _ANY_COUNTRY_WORDS = frozenset({"any", "any country"})
 
 
-def _work_locations_ops(op: SetWorkLocationsOp, problems: List[str]) -> List[Operation]:
-    """Countries resolved like ``add_market`` (exact or unique prefix; ``any`` alone means anywhere); a region,
-    an ambiguous or an unknown name is a problem."""
+def _candidate_languages_ops(op: SetCandidateLanguagesOp, problems: List[str]) -> List[Operation]:
+    """Checked here, not only by ``validate_snapshot``, so the problem names this operation (an interview draft
+    then asks the languages question again): at most ``MAX_CANDIDATE_LANGUAGES``, each code once."""
+    if len(op.languages) > MAX_CANDIDATE_LANGUAGES:
+        problems.append(f"{len(op.languages)} languages; at most {MAX_CANDIDATE_LANGUAGES} can be set.")
+        return []
     before = len(problems)
+    seen: set = set()
+    for item in op.languages:
+        if item.code in seen:
+            name = LANGUAGE_NAMES.get(item.code, item.code)
+            problems.append(f"{name} is listed twice; give each language once, with one level.")
+        seen.add(item.code)
+    if len(problems) > before:
+        return []
+    return [SetField("candidate_languages", tuple(CandidateLanguage(i.code, i.level) for i in op.languages))]
+
+
+def _work_cities(op: SetWorkLocationsOp, problems: List[str]) -> Tuple[str, ...]:
+    """The cities, whitespace-collapsed; more than ``MAX_WORK_CITIES`` or one city twice (by ``city_key``:
+    ``Lisboa`` is ``Lisbon``) is a problem."""
+    cities = tuple(_words(city) for city in op.hybrid_onsite_cities)
+    if len(cities) > MAX_WORK_CITIES:
+        problems.append(f"{len(cities)} cities; at most {MAX_WORK_CITIES} can be set.")
+        return cities
+    first: Dict[str, str] = {}
+    for city in cities:
+        key = city_key(city)
+        if key in first:
+            problems.append(f"'{_line(first[key], 60)}' and '{_line(city, 60)}' are the same city; name it once.")
+        else:
+            first[key] = city
+    return cities
+
+
+def _remote_countries(op: SetWorkLocationsOp, problems: List[str]) -> Tuple[str, ...]:
+    """Countries resolved like ``add_market`` (exact or unique prefix; ``any`` alone means anywhere); a region,
+    an ambiguous or an unknown name, a country named twice, ``any`` beside countries and more than
+    ``MAX_REMOTE_COUNTRIES`` are problems."""
+    if len(op.remote_countries) > MAX_REMOTE_COUNTRIES:
+        problems.append(f"{len(op.remote_countries)} remote countries; at most {MAX_REMOTE_COUNTRIES} can be set.")
+        return ()
     countries: List[str] = []
     for name in op.remote_countries:
         if name.casefold() in _ANY_COUNTRY_WORDS:
@@ -433,12 +477,24 @@ def _work_locations_ops(op: SetWorkLocationsOp, problems: List[str]) -> List[Ope
                 problems.append(f"Unknown country '{_line(name, 60)}'. Try the English name, e.g. Germany.")
         elif match.country is None:
             problems.append(f"{match.name} is a region, not a country; name its countries for remote work, or any.")
+        elif match.country in countries:
+            problems.append(f"{match.name} is listed twice; name each country once.")
         else:
             countries.append(match.country)
+    if ANY_COUNTRY in countries and len(op.remote_countries) > 1:
+        problems.append(f"'{ANY_COUNTRY}' already means every country; name countries or any, not both.")
+    return tuple(countries)
+
+
+def _work_locations_ops(op: SetWorkLocationsOp, problems: List[str]) -> List[Operation]:
+    """Checked here, not only by ``validate_snapshot``, so every problem names this operation (an interview
+    draft then asks the markets question again)."""
+    before = len(problems)
+    cities = _work_cities(op, problems)
+    countries = _remote_countries(op, problems)
     if len(problems) > before:
         return []
-    cities = tuple(_words(city) for city in op.hybrid_onsite_cities)
-    return [SetField("work_locations", WorkLocations(cities, tuple(countries), op.unknown_mode))]
+    return [SetField("work_locations", WorkLocations(cities, countries, op.unknown_mode))]
 
 
 def _convert(op: Any, work: ProfileSnapshot, problems: List[str]) -> List[Operation]:
@@ -474,7 +530,7 @@ def _convert(op: Any, work: ProfileSnapshot, problems: List[str]) -> List[Operat
     if isinstance(op, SetPausedOp):
         return [SetField("paused", op.paused)]
     if isinstance(op, SetCandidateLanguagesOp):
-        return [SetField("candidate_languages", tuple(CandidateLanguage(i.code, i.level) for i in op.languages))]
+        return _candidate_languages_ops(op, problems)
     if isinstance(op, SetWorkLocationsOp):
         return _work_locations_ops(op, problems)
     raise TranslationProblem("unsupported operation")  # unreachable: the schema is closed

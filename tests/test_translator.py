@@ -761,7 +761,7 @@ def test_candidate_languages_schema_normalises_and_refuses():
         {"languages": [{"code": "en", "level": None}]},
         {"languages": [{"code": "en", "level": "C1", "note": "x"}]},
         {"languages": [{"code": "en", "level": "C1"}], "extra": 1},
-        {"languages": [{"code": f"a{chr(97 + n)}", "level": "B1"} for n in range(21)]},
+        {"languages": [{"code": f"{chr(97 + n // 26)}{chr(97 + n % 26)}", "level": "B1"} for n in range(41)]},
         {},
     ):
         with pytest.raises(ValidationError):
@@ -776,8 +776,8 @@ def test_work_locations_schema_refuses_bad_shapes():
         {"unknown_mode": "maybe"},
         {"hybrid_onsite_cities": ["x" * 81]},
         {"hybrid_onsite_cities": [""]},
-        {"hybrid_onsite_cities": [f"City {n}" for n in range(21)]},
-        {"remote_countries": [f"Country {n}" for n in range(61)]},
+        {"hybrid_onsite_cities": [f"City {n}" for n in range(41)]},
+        {"remote_countries": [f"Country {n}" for n in range(121)]},
         {"note": "x"},
     ):
         with pytest.raises(ValidationError):
@@ -815,6 +815,51 @@ def test_work_locations_country_problems_are_reported():
     assert exc.value.op_kinds == ("set_work_locations",)
 
 
+@pytest.mark.parametrize("example, message", [
+    ({"op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "en", "level": "B2"}]},
+     "English is listed twice; give each language once, with one level."),
+    ({"op": "set_candidate_languages", "languages": [{"code": f"a{chr(97 + n)}", "level": "B1"} for n in range(21)]},
+     "21 languages; at most 20 can be set."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon", "Lisboa"], "remote_countries": []},
+     "'Lisbon' and 'Lisboa' are the same city; name it once."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": ["Porto", " porto "], "remote_countries": []},
+     "'Porto' and 'porto' are the same city; name it once."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [f"City {n}" for n in range(21)], "remote_countries": []},
+     "21 cities; at most 20 can be set."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": ["Portugal", "portugal"]},
+     "Portugal is listed twice; name each country once."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": ["any", "Portugal"]},
+     "'any' already means every country; name countries or any, not both."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": [f"C{n}" for n in range(61)]},
+     "61 remote countries; at most 60 can be set."),
+])
+def test_preference_duplicates_and_limits_are_problems(example, message):
+    with pytest.raises(TranslationProblem) as exc:
+        ops_of(example)
+    assert exc.value.messages == [message]
+    assert exc.value.op_kinds == (example["op"],)
+
+
+def test_preference_problems_name_the_operation_among_others():
+    with pytest.raises(TranslationProblem) as exc:
+        ops_of(
+            {"op": "add_role", "name": "<ROLE2>", "synonyms": []},
+            {"op": "set_candidate_languages", "languages": [{"code": "de", "level": "B1"}, {"code": "DE", "level": "C1"}]},
+        )
+    assert exc.value.op_kinds == ("set_candidate_languages",)
+
+
+def test_preference_schema_bounds_are_wider_than_the_profile_limits():
+    """An over-limit list parses (the conversion reports it, so an interview asks again); a runaway one does
+    not."""
+    many = {"op": "set_candidate_languages", "languages": [
+        {"code": f"{chr(97 + n // 26)}{chr(97 + n % 26)}", "level": "B1"} for n in range(41)]}
+    with pytest.raises(ValidationError):
+        TranslatorReply.model_validate(reply(many))
+    many["languages"] = many["languages"][:40]
+    assert TranslatorReply.model_validate(reply(many))
+
+
 def test_preference_proposal_diff_and_validation():
     proposal = prepare_proposal(parsed_ops(
         {"op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "de", "level": "B1"}]},
@@ -823,9 +868,10 @@ def test_preference_proposal_diff_and_validation():
     assert "candidate_languages: (none) -> en C1, de B1" in proposal.diff
     assert "work_locations: (none) -> hybrid/on-site: Lisbon; remote: portugal; unknown: check" in proposal.diff
     assert proposal.text_changes == ()
-    with pytest.raises(ProfileValidationError):
+    with pytest.raises(TranslationProblem) as exc:  # reported by the conversion, naming the operation
         prepare_proposal(parsed_ops({"op": "set_candidate_languages", "languages": [
             {"code": "en", "level": "C1"}, {"code": "en", "level": "B1"}]}), snapshot(), mode="chat")
+    assert exc.value.op_kinds == ("set_candidate_languages",)
 
 
 def test_operations_json_round_trip_of_preference_operations():

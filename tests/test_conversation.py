@@ -2075,6 +2075,30 @@ def test_unknown_remote_country_reasks_the_markets_question(svc, clock, telegram
     assert iv_context(conv_store)["current"] == "markets"
 
 
+@pytest.mark.parametrize("op, slot, problem", [
+    ({"op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "en", "level": "B2"}]},
+     "languages", "English is listed twice"),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon", "Lisboa"], "remote_countries": []},
+     "markets", "'Lisbon' and 'Lisboa' are the same city"),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": ["any", "Portugal"]},
+     "markets", "'any' already means every country"),
+])
+def test_a_failing_preference_operation_reasks_its_question(svc, clock, telegram, turns, conv_store, op, slot, problem):
+    nonce = start_interview(svc, clock, telegram)
+    for text in SIX_SHORT[:-1]:
+        answer(svc, clock, text)
+    turns.add_draft(prop(op))
+    answer(svc, clock, SIX_SHORT[-1])  # the draft starts by itself and the operation cannot be used
+    shown = sent(telegram)
+    assert any(t.startswith("Not applied: " + conv.esc(problem)) for t in shown)
+    assert shown[-1] == conv.esc(QUESTIONS[slot])
+    context = iv_context(conv_store)
+    assert context["status"][slot] == "empty" and context["current"] == slot
+    assert slot not in context["facts"]
+    assert svc._interview[111] == (nonce, slot)
+    assert iv_buttons(telegram) == ["retry", "draft", "guided"]
+
+
 def test_reask_after_the_question_cap_is_still_asked(svc, clock, telegram, turns, conv_store):
     start_interview(svc, clock, telegram)
     for slot in ("roles", "markets"):
