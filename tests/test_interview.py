@@ -777,3 +777,35 @@ def test_questions_and_extract_ask_for_what_the_profile_needs():
     lowered = iv.EXTRACT_SYSTEM_PROMPT.lower()
     assert "at most 1,000 characters" in lowered and "past job titles" in lowered
     assert "level the cv gives" in lowered and "confirm" in lowered
+
+
+# --- structured preferences: the draft mapping and the levels read on the languages confirm step ---------
+
+
+def test_facts_header_maps_languages_and_markets_to_the_preference_operations():
+    header = iv.FACTS_HEADER
+    assert "set_candidate_languages" in header and "set_work_locations" in header
+    assert "never set the output language" in header and "bonus_criteria" in header
+    assert "unknown_mode check" in header
+
+
+def test_languages_confirm_step_shows_the_levels_read():
+    s = state()
+    iv.add_note(s, "languages", "English C1, German B1")
+    noted, read, check = iv.question_for(s, "languages").split("\n")
+    assert noted == "Your working languages: I noted “English C1, German B1”."
+    assert read == "I read the levels as: English C1, German B1."
+    assert check == iv.CONFIRM_CHECKS["languages"] + " Send ok if it is right, or correct or complete it."
+
+
+def test_confirm_steps_without_levels_read_stay_unchanged():
+    s = state()
+    iv.add_note(s, "languages", "in English")  # a language without a level: nothing read
+    assert iv.question_for(s, "languages") == iv.CONFIRM_TEMPLATE.format(
+        label=iv.CONFIRM_LABELS["languages"], noted="in English", check=iv.CONFIRM_CHECKS["languages"]
+    )
+    for slot in ("roles", "markets", "level", "avoid", "bonus"):
+        iv.add_note(s, slot, "English C1 in Lisbon")
+        assert iv.question_for(s, slot) == iv.CONFIRM_TEMPLATE.format(
+            label=iv.CONFIRM_LABELS[slot], noted="English C1 in Lisbon", check=iv.CONFIRM_CHECKS[slot]
+        )
