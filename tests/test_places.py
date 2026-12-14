@@ -179,6 +179,28 @@ def test_job_country_from_location(location, expected):
 def test_job_country_prefers_a_country_in_the_location_over_the_city_table():
     # a city table entry never overrides a country the location states
     assert job_country("Porto, Spain", None, None) == "spain"
+    assert job_country("London, Ontario, Canada", None, None) == "canada"
+    assert job_country("London, Ontario, Canada", "London", None) == "canada"  # nor the office city's entry
+    assert job_country("Dublin, OH", "Dublin", None) == "usa"
+
+
+@pytest.mark.parametrize(
+    "location, expected",
+    [
+        ("Dublin, OH", "usa"),  # python-jobspy's US form "City, ST"
+        ("Dublin, OH (Hybrid)", "usa"),
+        ("London, UK", "uk"),  # a country named exactly wins over the US form
+        ("London, Ontario, Canada", "canada"),
+        ("Remote (Portugal)", "portugal"),
+        ("Dublin, oh", None),  # lower case: not the US form
+        ("Dublin, Columbus, OH", None),  # three segments: not the US form
+        ("Lisbon", None),
+        ("OH", None),
+        (None, None),
+    ],
+)
+def test_location_country_reads_only_the_location_text(location, expected):
+    assert places.location_country(location) == expected
 
 
 def test_job_country_office_city_before_job_city():

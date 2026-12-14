@@ -70,6 +70,8 @@ _PROVINCE_WORDS_RE = re.compile(r"(?<!\w)(?:woj\.|wojewodztwo|voivodeship)(?!\w)
 _PROVINCE_ONLY_RE = re.compile(r"^(?:woj\.|wojewodztwo)(?:\s|$)|(?:^|\s)(?:voivodeship|wojewodztwo)$")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _REMOTE_ONLY_SUFFIX_RE = re.compile(r"\s*\(\s*remote only\s*\)\s*$", re.IGNORECASE)
+_US_STATE_RE = re.compile(r"[A-Z]{2}")  # python-jobspy writes US jobs as "City, ST"
+US_COUNTRY = "usa"
 
 
 def fold_place(text: str) -> str:
@@ -145,17 +147,22 @@ def job_city(location: Optional[str]) -> Optional[str]:
     return display or None
 
 
-def _location_country(location: Optional[str]) -> Optional[str]:
-    """A country named exactly by a comma segment (or a parenthetical) of the location, last segment first."""
+def location_country(location: Optional[str]) -> Optional[str]:
+    """The country the location text itself names (no city table, no query): a comma segment (or a
+    parenthetical) that is exactly a country name or alias, last segment first; else python-jobspy's US form
+    ``"City, ST"`` (exactly two segments, the last two upper-case letters) -> ``usa``, so ``"Dublin, OH"`` is
+    never Ireland."""
     text = location or ""
-    candidates = [part.strip() for part in _PAREN_RE.sub(" ", text).split(",")]
-    candidates.reverse()
+    segments = [part.strip() for part in _PAREN_RE.sub(" ", text).split(",")]
+    candidates = list(reversed(segments))
     candidates.extend(m.strip() for m in _PAREN_CONTENT_RE.findall(text))
     for candidate in candidates:
         if candidate:
             key = country_key(candidate)
             if key is not None:
                 return key
+    if len(segments) == 2 and segments[0] and _US_STATE_RE.fullmatch(segments[1]):
+        return US_COUNTRY
     return None
 
 
@@ -163,6 +170,17 @@ def _city_country(city: Optional[str]) -> Optional[str]:
     if not city or not city.strip():
         return None
     return _CITY_COUNTRY.get(city_key(city))
+
+
+def city_matches(city: str, listed: str, country: Optional[str]) -> bool:
+    """True when ``listed`` names the job's ``city`` (same ``city_key``). When ``country`` (the country the
+    job's location names) is known and the city is in the table with another country, it is a different
+    city of the same name (``London, Ontario, Canada`` is not London): no match. A city outside the table
+    compares by its name only."""
+    if city_key(city) != city_key(listed):
+        return False
+    table_country = _city_country(listed)
+    return country is None or table_country is None or table_country == country
 
 
 def _query_country(source_query: Optional[str]) -> Optional[str]:
@@ -193,7 +211,7 @@ def job_country(
     """The job's country key: a country the location names, else the city table (office city, then job
     city), else the query that found the job. None when nothing says it."""
     return (
-        _location_country(location)
+        location_country(location)
         or _city_country(office_city)
         or _city_country(job_city(location))
         or _query_country(source_query)
@@ -213,5 +231,5 @@ def display_place(office_city: Optional[str], location: Optional[str]) -> Option
     city = place_city(office_city, location)
     if city:
         return city
-    country = _location_country(location) or _location_country(office_city)
+    country = location_country(location) or location_country(office_city)
     return COUNTRIES[country].name if country is not None else None

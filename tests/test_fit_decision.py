@@ -146,6 +146,29 @@ def test_city_aliases_fold_through_the_decision(office, location, listed):
 
 
 @pytest.mark.parametrize(
+    "mode,office,location,cities,countries,verdict,reason",
+    [
+        # a listed table city never matches a job whose location names another country
+        ("hybrid", None, "London, Ontario, Canada", ("London",), (), "mismatch", "city_outside"),
+        ("onsite", "London", "London, Ontario, Canada", ("London",), (), "mismatch", "city_outside"),
+        ("hybrid", None, "Dublin, OH", ("Dublin",), (), "mismatch", "city_outside"),
+        ("unknown", None, "London, Ontario, Canada", ("London",), (), "unclear", "unknown_city_outside"),
+        ("hybrid", None, "London, United Kingdom", ("London",), (), "ok", "city_ok"),
+        ("hybrid", None, "London", ("London",), (), "ok", "city_ok"),  # no country named: the name decides
+        # a city outside the table compares by its name only
+        ("hybrid", None, "Coimbra, Portugal", ("Coimbra",), (), "ok", "city_ok"),
+        ("hybrid", None, "Coimbra, Spain", ("Coimbra",), (), "ok", "city_ok"),
+        # the US form "City, ST" names the USA, never the table city's country
+        ("remote", None, "Dublin, OH", (), ("ireland",), "mismatch", "remote_country_outside"),
+        ("remote", None, "Dublin, Ireland", (), ("ireland",), "ok", "remote_ok"),
+    ],
+)
+def test_city_matching_respects_the_country_the_location_names(mode, office, location, cities, countries, verdict, reason):
+    fit = _decide(_facts(mode, office), _policy(cities, countries), location)
+    assert (fit.location, fit.location_reason) == (verdict, reason)
+
+
+@pytest.mark.parametrize(
     "location,mode,reject,check",
     [
         ("Vienna, Austria", "check", False, True),

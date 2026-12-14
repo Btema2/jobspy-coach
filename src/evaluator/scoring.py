@@ -14,7 +14,7 @@ them under their old names.
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-from src.evaluator.places import city_key, job_city, job_country, place_city
+from src.evaluator.places import city_matches, job_city, job_country, location_country, place_city
 from src.evaluator.schemas import WORK_MODES, RequiredLanguageFact
 from src.filters.rules import CompiledRule
 
@@ -154,9 +154,10 @@ def _decide_remote(
     return LOCATION_MISMATCH, REASON_REMOTE_COUNTRY_OUTSIDE
 
 
-def _listed(city: str, wl: WorkLocations) -> bool:
-    key = city_key(city)
-    return any(city_key(listed) == key for listed in wl.hybrid_onsite_cities)
+def _listed(city: str, wl: WorkLocations, country: Optional[str]) -> bool:
+    """``city`` is one of the listed cities; a table city in another country than ``country`` (the one the
+    job's location names) is not (``places.city_matches``)."""
+    return any(city_matches(city, listed, country) for listed in wl.hybrid_onsite_cities)
 
 
 def _decide_location(
@@ -171,13 +172,13 @@ def _decide_location(
         city = place_city(facts.office_city, location)
         if city is None:
             return LOCATION_UNCLEAR, REASON_CITY_UNKNOWN
-        if _listed(city, wl):
+        if _listed(city, wl, location_country(location) or location_country(facts.office_city)):
             return LOCATION_OK, REASON_CITY_OK
         return LOCATION_MISMATCH, REASON_CITY_OUTSIDE
     city = job_city(location)  # unknown work mode: the job's own city decides, never a mismatch
     if city is None:
         return LOCATION_UNCLEAR, REASON_UNKNOWN_NO_CITY
-    if _listed(city, wl):
+    if _listed(city, wl, location_country(location)):
         return LOCATION_OK, REASON_UNKNOWN_CITY_OK
     return LOCATION_UNCLEAR, REASON_UNKNOWN_CITY_OUTSIDE
 
