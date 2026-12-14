@@ -139,12 +139,15 @@ class TelegramNotifier:
         date_str: str,
         update_notice: Optional[str] = None,
         lang: Optional[str] = None,
+        health_line: Optional[str] = None,
     ) -> int:
         self.last_digest_total = 0
         if not jobs:
             return 0
 
-        chunks = format_digest_chunks(jobs, date_str=date_str, update_notice=update_notice, lang=lang)
+        chunks = format_digest_chunks(
+            jobs, date_str=date_str, update_notice=update_notice, lang=lang, health_line=health_line
+        )
         self.last_digest_total = len(chunks)
         sent_count = 0
         for chunk in chunks:

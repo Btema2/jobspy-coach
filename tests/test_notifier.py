@@ -484,7 +484,9 @@ def test_send_daily_digest_forwards_update_notice(monkeypatch):
     count = notifier.send_daily_digest([job], date_str="22.10.2026", update_notice=notice)
 
     assert count == 2
-    mock_format.assert_called_once_with([job], date_str="22.10.2026", update_notice=notice, lang=None)
+    mock_format.assert_called_once_with(
+        [job], date_str="22.10.2026", update_notice=notice, lang=None, health_line=None
+    )
     notifier.close()
 
 

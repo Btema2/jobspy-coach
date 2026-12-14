@@ -585,15 +585,25 @@ def test_digest_now_sends_rows_once_and_they_leave_the_queue(tmp_path, monkeypat
     assert daemon._last_digest_send == DigestSend(sent=1, total=1, jobs=2, more=0)
     assert _status_counts(daemon) == {"digest_sent": 2}
     job()
-    assert notifier.sent[-1] == "Nothing is waiting"
+    # nothing is left: the quiet-day report answers (it counts the two jobs as already sent), no result line
+    assert notifier.sent[-1].startswith("🌙") and ": 2 (WOW" in notifier.sent[-1]
+    assert "Nothing is waiting" not in notifier.sent
     assert daemon.run_daily_digest_cycle() == 0  # the next (cron) digest has nothing left
 
 
-def test_digest_now_with_nothing_waiting(tmp_path, monkeypatch):
+def test_digest_now_with_nothing_waiting_sends_the_quiet_report(tmp_path, monkeypatch):
     daemon, notifier = _digest_daemon(tmp_path, monkeypatch)
     _pending_for_digest(daemon, [3.0])  # below the digest threshold
     daemon._digest_now_job()
-    assert notifier.sent == ["Nothing is waiting"]
+    assert len(notifier.sent) == 1 and notifier.sent[0].startswith("🌙")
+    assert daemon._last_digest_send.quiet
+    assert daemon.db.get_health_value("last_morning_at") is None  # /digest leaves the morning window alone
+
+
+def test_digest_now_falls_back_to_the_line_when_the_quiet_report_fails(tmp_path, monkeypatch):
+    daemon, notifier = _digest_daemon(tmp_path, monkeypatch, results=[False, True])
+    daemon._digest_now_job()
+    assert notifier.sent[-1] == "Nothing is waiting"
 
 
 def test_digest_now_partial_send_warns(tmp_path, monkeypatch):
@@ -724,7 +734,7 @@ def test_digest_now_right_after_a_job_that_is_still_sending_its_line(tmp_path, m
         job()
         assert notifier.sent[-1] == "Sent 1 job"
         job()
-        assert notifier.sent[-1] == "Nothing is waiting"
+        assert notifier.sent[-1].startswith("🌙")  # nothing left: the quiet-day report
     finally:
         release.set()
         first.join(WAIT)
