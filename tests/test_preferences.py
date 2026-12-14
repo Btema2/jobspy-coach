@@ -83,7 +83,7 @@ def test_level_table_text_is_one_sentence_built_from_the_table():
     "text, expected",
     [
         ("en", "en"), ("EN", "en"), (" de ", "de"), ("German", "de"), ("german", "de"), ("SPANISH", "es"),
-        ("Ukrainian", "uk"), ("fr", "fr"), ("klingon", None), ("", None), ("eng", None), ("e1", None),
+        ("Portuguese", "pt"), ("fr", "fr"), ("klingon", None), ("", None), ("eng", None), ("e1", None),
     ],
 )
 def test_language_code(text, expected):
