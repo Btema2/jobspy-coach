@@ -1,8 +1,16 @@
-"""Revive pre-filtered rows and re-bucket evaluated rows after a rule or threshold change (no LLM call)."""
+"""Revive pre-filtered rows and re-bucket evaluated rows after a rule, threshold or preference change (no LLM
+call)."""
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
-from src.evaluator.scoring import ScoringPolicy, final_score
+from src.evaluator.scoring import (
+    ScoringPolicy,
+    decide_fit,
+    facts_from_job,
+    final_score,
+    fit_columns,
+    reject_cause,
+)
 from src.filters.pre_filter import pre_filter_job
 from src.filters.rules import CompiledRule, match_title
 from src.storage.db import STALE_PENDING_DAYS, Database
@@ -28,6 +36,7 @@ class RebucketResult:
     to_dismissed: int
     samples: Tuple[str, ...]
     too_old: int = 0
+    no_facts: int = 0  # rows without stored facts while a preference is set: location / language not re-decided
 
 
 def requeue_prefiltered(
@@ -62,34 +71,53 @@ def rebucket_evaluated(
     dry_run: bool = False,
     max_age_days: int = STALE_PENDING_DAYS,
 ) -> RebucketResult:
-    """Recompute the final score and bucket of evaluated rows from their stored model output.
+    """Recompute the final score, bucket, fit verdicts and reject cause of evaluated rows from their stored
+    model output and facts, under the current policy.
 
     Only ``pending`` and ``dismissed`` rows are looked at; a row that now reaches the WOW level simply joins
     the digest (no instant alert is ever sent from here). Rows without the stored fields are skipped, and rows
     older than ``max_age_days`` are only counted (``too_old``): a revived one would expire at the next digest.
+    Rows without stored facts are still re-bucketed (thresholds, title rules); while a preference is set they
+    are counted as ``no_facts``, because their location and language cannot be re-decided.
     """
     rows = db.get_rebucket_candidates(max_age_days)
     too_old = db.count_rebucket_older_than(max_age_days)
-    changes: List[Tuple[int, float, str]] = []
+    changes: List[Tuple[int, float, str, Dict[str, Any]]] = []
     samples: List[str] = []
-    skipped = to_digest = to_dismissed = 0
+    skipped = to_digest = to_dismissed = no_facts = 0
     for job in rows:
         if None in (job.eval_raw_score, job.eval_is_core_role, job.eval_bonus_flag, job.eval_hard_reject):
             skipped += 1
             continue
         hit = match_title(job.title, policy.rules)
+        title_reason = hit.reason if hit else None
+        facts = facts_from_job(job)
+        if facts is None and policy.extracts_facts:
+            no_facts += 1
+        fit = decide_fit(
+            facts,
+            location=job.location,
+            remote_verified=job.remote_status == "verified",
+            source_query=job.source_query,
+            policy=policy,
+        )
         score = final_score(
             job.eval_raw_score,
             hard_reject=job.eval_hard_reject,
             bonus_flag=job.eval_bonus_flag,
             is_core_role=job.eval_is_core_role,
-            title_reason=hit.reason if hit else None,
+            title_reason=title_reason,
             policy=policy,
+            fit=fit,
         )
         status = "pending" if score >= policy.digest_threshold else "dismissed"
-        if score == job.eval_score and status == job.notification_status:
+        columns = fit_columns(fit)
+        columns["eval_reject_cause"] = reject_cause(
+            hard_reject=job.eval_hard_reject, raw=job.eval_raw_score, title_reason=title_reason, fit=fit
+        )
+        if score == job.eval_score and status == job.notification_status and columns == _stored_columns(job):
             continue
-        changes.append((job.id, score, status))
+        changes.append((job.id, score, status, columns))
         if status == "pending":
             to_digest += 1
         else:
@@ -97,4 +125,17 @@ def rebucket_evaluated(
         if len(samples) < SAMPLE_LIMIT:
             samples.append(job.title)
     changed = len(changes) if dry_run else db.apply_rebucket(changes)
-    return RebucketResult(len(rows), changed, skipped, to_digest, to_dismissed, tuple(samples), too_old)
+    return RebucketResult(
+        len(rows), changed, skipped, to_digest, to_dismissed, tuple(samples), too_old, no_facts
+    )
+
+
+def _stored_columns(job: Any) -> Dict[str, Any]:
+    """The verdict and cause values a row holds, in the shape of ``fit_columns`` plus the cause."""
+    return {
+        "eval_location_verdict": job.eval_location_verdict,
+        "eval_location_reason": job.eval_location_reason,
+        "eval_language_verdict": job.eval_language_verdict,
+        "eval_language_checks": job.eval_language_checks if job.eval_language_verdict is not None else None,
+        "eval_reject_cause": job.eval_reject_cause,
+    }
