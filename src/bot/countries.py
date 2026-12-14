@@ -143,6 +143,16 @@ def _exact_index() -> Dict[str, CountryMatch]:
 _EXACT = _exact_index()
 
 
+def country_key(text: str) -> Optional[str]:
+    """The canonical value of an exact country name, key or alias (case and diacritics folded).
+
+    A region (Europe, Worldwide), a prefix or anything else is None: this reads job locations, where a
+    guess would be worse than no answer.
+    """
+    match = _EXACT.get(_fold(text))
+    return match.country if match is not None else None
+
+
 def resolve_country(text: str) -> CountryResolution:
     """Exact name, alias or region; else a prefix (3+ characters) of a name or alias; else nothing."""
     folded = _fold(text)
