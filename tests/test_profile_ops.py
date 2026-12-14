@@ -30,6 +30,7 @@ from src.profile.ops import (
     validate_snapshot,
 )
 from src.profile.snapshot import (
+    CandidateLanguage,
     Market,
     PinnedQuery,
     ProfileFields,
@@ -37,7 +38,9 @@ from src.profile.snapshot import (
     Role,
     RoleTerm,
     Rule,
+    WorkLocations,
 )
+from src.profile.compiler import KNOWN_COUNTRIES
 from src.profile.store import ProfileStore
 from src.storage.db import Database
 
@@ -862,3 +865,189 @@ def test_restoring_a_schema_1_version_yields_the_current_seed_text(started: Prof
     assert fields.core_role_definition == legacy_seed.LEGACY_CORE_ROLE_DEFINITION
     assert fields.adjacent_role_definition == legacy_seed.LEGACY_V1_ADJACENT_ROLE_DEFINITION + " Mine."  # edited
     assert result.version == 4
+
+
+# --- structured preferences ------------------------------------------------------------------------
+
+_LANGS = (CandidateLanguage("en", "C1"), CandidateLanguage("de", "B1"), CandidateLanguage("es", "native"))
+_WL = WorkLocations(("Lisbon", "Porto"), ("portugal",), "check")
+_WL_LINE = "hybrid/on-site: Lisbon, Porto; remote: portugal; unknown: check"
+
+
+def test_preference_limits():
+    assert ops.MAX_CANDIDATE_LANGUAGES == 20
+    assert ops.MAX_WORK_CITIES == 20
+    assert ops.MAX_REMOTE_COUNTRIES == 60
+
+
+def test_set_preferences_diff_undo_and_restore(started: ProfileStore):
+    first = apply_changes(started, [SetField("candidate_languages", list(_LANGS))], label="languages")
+    assert first.diff == ["candidate_languages: (none) -> en C1, de B1, es native"]
+    snap = started.read_snapshot()
+    assert snap is not None and snap.fields.candidate_languages == _LANGS  # a list is stored as a tuple
+
+    second = apply_changes(started, [SetField("work_locations", _WL)], label="locations")
+    assert second.diff == [f"work_locations: (none) -> {_WL_LINE}"]
+    assert second.version == 3
+
+    back = undo(started)
+    assert back.diff == [f"work_locations: {_WL_LINE} -> (none)"]
+    snap = started.read_snapshot()
+    assert snap is not None
+    assert snap.fields.work_locations == WorkLocations() and snap.fields.candidate_languages == _LANGS
+
+    restore(started, 3)
+    snap = started.read_snapshot()
+    assert snap is not None and snap.fields.work_locations == _WL and snap.fields.candidate_languages == _LANGS
+
+    cleared = restore(started, 1)
+    assert cleared.diff == [
+        "candidate_languages: en C1, de B1, es native -> (none)",
+        f"work_locations: {_WL_LINE} -> (none)",
+    ]
+    snap = started.read_snapshot()
+    assert snap is not None and snap.fields.candidate_languages == () and snap.fields.work_locations == WorkLocations()
+
+
+def test_preference_diff_lines_are_single_lines():
+    new = _snap(fields=ProfileFields(
+        paused=True,
+        candidate_languages=(CandidateLanguage("fr", "B2"),),
+        work_locations=WorkLocations(("Vienna",), ("any",), "reject"),
+    ))
+
+    lines = diff_snapshots(_snap(), new)
+
+    assert lines == [
+        "candidate_languages: (none) -> fr B2",
+        "work_locations: (none) -> hybrid/on-site: Vienna; remote: any; unknown: reject",
+    ]
+    assert diff_snapshots(new, new) == []
+
+
+def test_mode_only_work_location_change_has_a_diff_line(started: ProfileStore):
+    result = apply_changes(started, [SetField("work_locations", WorkLocations(unknown_mode="reject"))], label="x")
+    assert result.diff == ["work_locations: (none) -> (none); unknown: reject"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "en C1",
+        [("en", "C1")],
+        (CandidateLanguage(1, "C1"),),  # type: ignore[arg-type]
+        (CandidateLanguage("en", None),),  # type: ignore[arg-type]
+        None,
+        WorkLocations(),
+    ],
+)
+def test_set_candidate_languages_type_errors(started: ProfileStore, value):
+    with pytest.raises(ProfileValidationError, match="wrong type"):
+        apply_changes(started, [SetField("candidate_languages", value)], label="x")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        {"remote_countries": ["portugal"]},
+        _LANGS,
+        WorkLocations("Lisbon", (), "check"),  # type: ignore[arg-type]
+        WorkLocations((1,), (), "check"),  # type: ignore[arg-type]
+        WorkLocations((), ("portugal",), None),  # type: ignore[arg-type]
+    ],
+)
+def test_set_work_locations_type_errors(started: ProfileStore, value):
+    with pytest.raises(ProfileValidationError, match="wrong type"):
+        apply_changes(started, [SetField("work_locations", value)], label="x")
+
+
+def _languages(n: int):
+    codes = [a + b for a in "abcdefghij" for b in "abcdefghij"][:n]
+    return tuple(CandidateLanguage(code, "B1") for code in codes)
+
+
+@pytest.mark.parametrize(
+    "field, value, needle",
+    [
+        ("candidate_languages", (CandidateLanguage("eng", "C1"),), "two-letter"),
+        ("candidate_languages", (CandidateLanguage("e1", "C1"),), "two-letter"),
+        ("candidate_languages", (CandidateLanguage("en", "C3"),), "level"),
+        ("candidate_languages", (CandidateLanguage("en", "fluent"),), "level"),
+        ("candidate_languages", (CandidateLanguage("en", "C1"), CandidateLanguage("EN", "B2")), "twice"),
+        ("candidate_languages", _languages(21), "at most 20"),
+        ("work_locations", WorkLocations((), ("atlantis",)), "atlantis"),
+        ("work_locations", WorkLocations((), ("any", "portugal")), "any"),
+        ("work_locations", WorkLocations((), ("portugal", "Portugal ")), "twice"),
+        ("work_locations", WorkLocations((), tuple(sorted(KNOWN_COUNTRIES))[:61]), "at most 60"),
+        ("work_locations", WorkLocations(("Lisbon",), (), "maybe"), "unknown_mode"),
+        ("work_locations", WorkLocations(tuple(f"City {i}" for i in range(21))), "at most 20"),
+        ("work_locations", WorkLocations(("Munich", "München")), "twice"),
+        ("work_locations", WorkLocations(("Kraków", "Cracow")), "twice"),
+        ("work_locations", WorkLocations(("",)), "1-80"),
+        ("work_locations", WorkLocations(("x" * 81,)), "1-80"),
+        ("work_locations", WorkLocations(("Lis\x00bon",)), "control"),
+    ],
+)
+def test_preference_validation(started: ProfileStore, field, value, needle):
+    with pytest.raises(ProfileValidationError) as exc:
+        apply_changes(started, [SetField(field, value)], label="x")
+    assert needle in _messages(exc)
+    snap = started.read_snapshot()
+    assert snap is not None and snap.version == 1  # nothing written
+
+
+def test_validate_snapshot_checks_preferences_without_normalising():
+    fields = ProfileFields(
+        paused=True,
+        candidate_languages=(CandidateLanguage("EN", "c1"),),
+        work_locations=WorkLocations((" Lisbon",), ("USA",), "Check"),
+    )
+    problems = " | ".join(validate_snapshot(_snap(fields=fields), None))
+    assert "'EN'" in problems and "'c1'" in problems
+    assert "Lisbon" in problems and "'USA'" in problems and "'Check'" in problems
+
+
+def test_preferences_are_normalised(started: ProfileStore):
+    apply_changes(
+        started,
+        [
+            SetField(
+                "candidate_languages",
+                (CandidateLanguage(" EN ", "b2"), CandidateLanguage("de", "Native"), CandidateLanguage("es", " c1 ")),
+            ),
+            SetField("work_locations", WorkLocations(("  Lisbon   Centre ", "Porto"), ("USA ",), " Reject ")),
+        ],
+        label="x",
+    )
+    snap = started.read_snapshot()
+    assert snap is not None
+    assert snap.fields.candidate_languages == (
+        CandidateLanguage("en", "B2"), CandidateLanguage("de", "native"), CandidateLanguage("es", "C1"),
+    )
+    assert snap.fields.work_locations == WorkLocations(("Lisbon Centre", "Porto"), ("usa",), "reject")
+
+
+def test_preferences_are_normalised_any_and_country_case(started: ProfileStore):
+    apply_changes(started, [SetField("work_locations", WorkLocations((), (" Any ",), "check"))], label="x")
+    snap = started.read_snapshot()
+    assert snap is not None and snap.fields.work_locations.remote_countries == ("any",)
+    apply_changes(started, [SetField("work_locations", WorkLocations((), ("Portugal", "US"), "check"))], label="y")
+    snap = started.read_snapshot()
+    assert snap is not None and snap.fields.work_locations.remote_countries == ("portugal", "usa")
+
+
+def test_valid_preference_edges_are_accepted(started: ProfileStore):
+    result = apply_changes(
+        started,
+        [
+            SetField("candidate_languages", _languages(20)),
+            SetField(
+                "work_locations",
+                WorkLocations(tuple(f"City {i}" for i in range(20)), tuple(sorted(KNOWN_COUNTRIES))[:60], "reject"),
+            ),
+        ],
+        label="x",
+    )
+    assert result.version == 2
+    assert all("\n" not in line for line in result.diff)
