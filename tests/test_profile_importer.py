@@ -743,3 +743,62 @@ def test_estimate_is_computed_after_normalising_boards():
 
     assert snap.fields.max_calls_per_cycle == 120
     assert any("max_calls_per_cycle raised to 120" in n for n in notes)
+
+
+# --- structured preferences in the YAML export ------------------------------------------------------
+
+
+def test_export_import_roundtrip_with_preferences(store: ProfileStore, tmp_path: Path):
+    from src.profile.snapshot import CandidateLanguage, WorkLocations
+
+    langs = (CandidateLanguage("en", "C1"), CandidateLanguage("de", "B1"), CandidateLanguage("es", "native"))
+    locations = WorkLocations(("Lisbon", "Porto"), ("portugal",), "reject")
+    snap = ProfileSnapshot(
+        ProfileFields(persona="<PERSONA>", paused=True, candidate_languages=langs, work_locations=locations)
+    )
+    apply_changes(store, [ReplaceProfile(snap)], label="x", expected_version=0)
+
+    out = export_profile(store, tmp_path / "p.yaml")
+    text = out.read_text(encoding="utf-8")
+    assert "candidate_languages:" in text and "work_locations:" in text and "hybrid_onsite_cities:" in text
+
+    loaded = load_profile_yaml(out)
+    assert loaded.fields.candidate_languages == langs
+    assert loaded.fields.work_locations == locations
+    stored = store.read_snapshot()
+    assert stored is not None and replace(loaded, version=0) == replace(stored, version=0)
+
+    # importing the file back changes nothing; importing it into a fresh profile restores both fields
+    result = apply_changes(store, [ReplaceProfile(loaded)], label="import", expected_version=1)
+    assert result.diff == []
+    fresh = ProfileStore(Database(tmp_path / "fresh.db"))
+    fresh._db.init_db()
+    apply_changes(fresh, [ReplaceProfile(loaded)], label="import", expected_version=0)
+    copied = fresh.read_snapshot()
+    assert copied is not None
+    assert copied.fields.candidate_languages == langs and copied.fields.work_locations == locations
+
+
+def test_schema_2_yaml_without_preferences_imports_with_empty_preferences(tmp_path: Path):
+    from src.profile.snapshot import WorkLocations
+
+    path = tmp_path / "old.yaml"
+    path.write_text(
+        "snapshot_schema: 2\nprofile:\n  persona: <PERSONA>\n  paused: true\nroles: []\n", encoding="utf-8"
+    )
+
+    loaded = load_profile_yaml(path)
+
+    assert loaded.fields.persona == "<PERSONA>"
+    assert loaded.fields.candidate_languages == () and loaded.fields.work_locations == WorkLocations()
+
+
+def test_yaml_with_a_bad_preference_shape_is_refused(tmp_path: Path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        "snapshot_schema: 3\nprofile:\n  work_locations:\n    cities: [Lisbon]\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ProfileValidationError) as exc:
+        load_profile_yaml(path)
+    assert any("cities" in m for m in exc.value.messages)
