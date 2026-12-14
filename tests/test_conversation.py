@@ -27,7 +27,17 @@ from src.bot.client import TelegramBotClient
 from src.bot.commands import TRIGGER_STARTED, BotContext
 from src.bot.conversation import ConversationService
 from src.bot.conversation_store import ConversationStore
-from src.bot.interview import MAX_INTERVIEW_QUESTIONS, MAX_SLOT_FACTS_CHARS, QUESTIONS, TURN_UNCHECKED_NOTE, ExtractReply, TurnReply
+from src.bot.interview import (
+    MAX_INTERVIEW_QUESTIONS,
+    MAX_SLOT_FACTS_CHARS,
+    MAX_SLOT_NOTES_CHARS,
+    QUESTIONS,
+    TURN_UNCHECKED_NOTE,
+    ExtractReply,
+    InterviewState,
+    TurnReply,
+    question_for,
+)
 from src.bot.privacy import CONSENT_NOTICE, CONSENT_VERSION
 from src.bot.state import BotStateStore
 from src.bot.translator import (
@@ -207,8 +217,8 @@ class FakeInterviewLLM:
             raise item
         return item(snapshot, state.mode)
 
-    def turn(self, state, slot, answer, request_id):
-        self.calls.append({"slot": slot, "answer": answer})
+    def turn(self, state, slot, answer, request_id, question=None):
+        self.calls.append({"slot": slot, "answer": answer, "question": question})
         self.entered.set()
         if self.gate is not None:
             assert self.gate.wait(10)
@@ -1553,12 +1563,40 @@ def test_vague_long_answer_gets_one_followup_and_its_answer_no_turn_call(svc, cl
     assert sent(telegram)[-1] == conv.esc(QUESTIONS["markets"])
 
 
-def test_answer_covering_two_slots_skips_the_second_question(svc, clock, telegram, turns, conv_store):
+def test_answer_covering_another_slot_gets_a_confirm_step_not_a_skip(svc, clock, telegram, turns, conv_store):
+    """The bug from a live test: a roles answer saying "in English" made the bot skip the languages question.
+    A covered topic is now shown back with the quoted words and the user confirms or completes it."""
+    nonce = start_interview(svc, clock, telegram)
+    turns.add(TurnReply(covers={"languages": "in <English>"}, followup=None))
+    answer(svc, clock, LONG + " in <English>")
+    context = iv_context(conv_store)
+    assert context["status"]["languages"] == "noted" and context["notes"] == {"languages": "in <English>"}
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["markets"])  # topics keep their order
+    answer(svc, clock, "Germany")
+    confirm = sent(telegram)[-1]
+    assert confirm.startswith("Your working languages: I noted “in &lt;English&gt;”.")  # escaped
+    assert svc._interview[111] == (nonce, "languages")
+    turns.add(TurnReply())
+    answer(svc, clock, "also German at B1 level and Ukrainian as my native language")
+    assert turns.calls[-1]["slot"] == "languages"
+    assert turns.calls[-1]["question"].startswith("Your working languages: I noted")  # the asked text
+    context = iv_context(conv_store)
+    assert context["status"]["languages"] == "filled" and context["notes"]["languages"] == "in <English>"
+    assert context["facts"]["languages"].startswith("also German")
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["level"])
+    assert context["asked_count"] == 4
+
+
+def test_ok_on_a_confirm_step_keeps_the_note_and_moves_on(svc, clock, telegram, turns, conv_store):
     start_interview(svc, clock, telegram)
-    turns.add(TurnReply(covers=["markets"], followup=None))
+    turns.add(TurnReply(covers={"markets": "in Germany or remote"}, followup=None))
     answer(svc, clock, LONG + " in Germany or remote")
-    assert sent(telegram)[-1] == conv.esc(QUESTIONS["languages"])
-    assert iv_context(conv_store)["status"]["markets"] == "filled"
+    assert "“in Germany or remote”" in sent(telegram)[-1]  # markets is next: its confirm step
+    answer(svc, clock, "ok")
+    context = iv_context(conv_store)
+    assert context["status"]["markets"] == "filled" and "markets" not in context["facts"]
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["languages"])  # no "Which ones?"
+    assert len(turns.calls) == 1
 
 
 def test_no_skips_and_yes_asks_which_ones(svc, clock, telegram, turns, conv_store):
@@ -1684,21 +1722,27 @@ def test_failed_turn_call_posts_the_unchecked_note_and_goes_on(svc, clock, teleg
     assert iv_context(conv_store)["status"]["roles"] == "filled"
 
 
-def test_eight_questions_then_the_draft_starts(svc, clock, telegram, turns, conv_store):
+def test_follow_ups_never_crowd_out_a_topic_and_eight_questions_end_it(svc, clock, telegram, turns, conv_store):
+    """Before, three follow-ups used the 8 questions up and the bonus question was never asked."""
     start_interview(svc, clock, telegram)
-    for slot in ("roles", "markets", "languages"):
-        turns.add(TurnReply(covers=[], followup=f"More about {slot}?"))
+    for slot in ("roles", "markets"):
+        turns.add(TurnReply(followup=f"More about {slot}?"))
         answer(svc, clock, LONG)
         assert sent(telegram)[-1] == f"More about {slot}?"
         answer(svc, clock, "ok sure")
-    answer(svc, clock, "Senior")  # level: question 7
-    assert sent(telegram)[-1] == conv.esc(QUESTIONS["avoid"])  # question 8
+    turns.add(TurnReply(followup="More about languages?"))
+    answer(svc, clock, LONG)  # languages: question 5; a follow-up would leave no room for bonus
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["level"])
+    answer(svc, clock, "Senior")
     answer(svc, clock, "Sales")
-    assert len(turns.draft_calls) == 1  # the cap starts the draft by itself
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["bonus"])  # question 8
+    assert turns.draft_calls == []
+    answer(svc, clock, "PMP")
+    assert len(turns.draft_calls) == 1  # every topic answered: the draft starts by itself
     context = turns.draft_calls[0]["state"]
-    assert context["asked_count"] == MAX_INTERVIEW_QUESTIONS and context["status"]["bonus"] == "empty"
+    assert context["asked_count"] == MAX_INTERVIEW_QUESTIONS
+    assert set(context["status"].values()) == {"filled"}
     assert conv.WORKING_REPLY in sent(telegram) and conv_store.get_pending(111) is not None
-    assert conv.esc(QUESTIONS["bonus"]) not in sent(telegram)
 
 
 def test_instruction_shaped_answer_is_only_a_masked_fact(svc, clock, telegram, turns, translator, conv_store, db):
@@ -1998,13 +2042,15 @@ def test_unknown_country_reasks_the_markets_question(svc, clock, telegram, turns
 
 def test_reask_after_the_question_cap_is_still_asked(svc, clock, telegram, turns, conv_store):
     start_interview(svc, clock, telegram)
-    for slot in ("roles", "markets", "languages"):
-        turns.add(TurnReply(covers=[], followup=f"More about {slot}?"))
+    for slot in ("roles", "markets"):
+        turns.add(TurnReply(followup=f"More about {slot}?"))
         answer(svc, clock, LONG)
         answer(svc, clock, "ok sure")
-    answer(svc, clock, "Senior")
+    for text in ("English", "Senior", "Sales"):
+        answer(svc, clock, text)
     turns.add_draft(prop({"op": "add_market", "country": "Atlantis"}))
-    answer(svc, clock, "Sales")  # question 8: the cap starts the draft
+    answer(svc, clock, "PMP")  # question 8: the cap starts the draft
+    assert iv_context(conv_store)["asked_count"] == MAX_INTERVIEW_QUESTIONS
     assert sent(telegram)[-1] == conv.esc(QUESTIONS["markets"])
     assert iv_context(conv_store)["asked_count"] <= MAX_INTERVIEW_QUESTIONS
     answer(svc, clock, "Germany")
@@ -2209,7 +2255,8 @@ def test_send_without_consent_holds_then_yes_completes_with_caption_stored_maske
     assert len(turns.extract_calls) == 1 and CV_BODY in turns.extract_calls[0]["text"]
     context = iv_context(conv_store)
     facts = "\n".join(context["facts"].values())
-    assert "Team lead" in facts and "<CAPTION-MARK>" in facts
+    assert context["notes"] == {"roles": "Team lead"}  # what the CV said: a note to confirm
+    assert "<CAPTION-MARK>" in facts  # the caption is the user's own words: an answer
     assert "caption.person@example.org" not in facts and "[email]" in facts
     assert svc._cv is None
     assert CV_BODY not in db_bytes(db.db_path)
@@ -2257,14 +2304,18 @@ def test_send_in_an_idle_chat_starts_the_update_interview_with_notices_only_at_s
     assert questions_at_extract == [False]  # the first question is never asked before extract
     context = iv_context(conv_store)
     assert context["mode"] == "update"
-    assert context["status"]["roles"] == "filled" and context["current"] == "markets"
+    assert context["status"]["roles"] == "noted" and context["current"] == "roles"
     shown = sent(telegram)
-    assert shown.index(conv.INTERVIEW_INTRO) < shown.index(conv.esc(QUESTIONS["markets"]))
+    confirm = conv.esc(question_for(InterviewState.from_json(context), "roles"))
+    assert confirm.startswith("The jobs you are looking for: I noted “Team lead”.")
+    assert shown.index(conv.INTERVIEW_INTRO) < shown.index(confirm)
     assert conv.esc(QUESTIONS["roles"]) not in shown
-    assert svc._interview[111] == (context["nonce"], "markets")
+    assert svc._interview[111] == (context["nonce"], "roles")
 
 
-def test_extract_success_fills_covered_slots_drops_the_cv_and_asks_only_gaps(svc, clock, telegram, turns, conv_store):
+def test_extract_success_notes_the_cv_drops_it_and_confirms_each_topic(svc, clock, telegram, turns, conv_store):
+    """A CV shows the past (past titles, places worked), so nothing it says is taken without the user seeing it:
+    each topic it answered gets a confirm step, in topic order, before the gaps."""
     send = preview_cv(svc, clock, telegram)
     turns.add_extract(ExtractReply(
         covers=["roles", "markets", "languages"],
@@ -2273,31 +2324,46 @@ def test_extract_success_fills_covered_slots_drops_the_cv_and_asks_only_gaps(svc
     svc.on_callback(callback(send))
     drain(svc, clock)
     context = iv_context(conv_store)
-    assert context["facts"]["roles"] == "Coach, write to [email]"
+    assert context["notes"]["roles"] == "Coach, write to [email]" and context["facts"] == {}
     assert [context["status"][s] for s in ("roles", "markets", "languages", "level")] == [
-        "filled", "filled", "filled", "empty"]
+        "noted", "noted", "noted", "empty"]
     assert context["created_at"] == clock.value
-    assert context["current"] == "level" and context["asked_count"] == 1
-    assert sent(telegram)[-1] == conv.esc(QUESTIONS["level"])
+    assert context["current"] == "roles" and context["asked_count"] == 1
+    shown = sent(telegram)
+    assert conv.CV_FACTS_NOTE.format(topics="roles, markets, languages") in shown
+    assert shown[-1].startswith("The jobs you are looking for: I noted “Coach, write to [email]”.")
     assert svc._cv is None
+    answer(svc, clock, "ok")
+    assert sent(telegram)[-1].startswith("Where you want to work: I noted “Germany”.")
+    answer(svc, clock, "no")  # not right: the full question follows, the note is gone
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["markets"])
+    assert "markets" not in iv_context(conv_store)["notes"]
+    answer(svc, clock, "Austria")
+    assert sent(telegram)[-1].startswith("Your working languages: I noted “English”.")
+    answer(svc, clock, "English C1, German B2")
     # the interview goes on with the gaps
-    answer(svc, clock, "Senior")
-    assert sent(telegram)[-1] == conv.esc(QUESTIONS["avoid"])
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["level"])
+    context = iv_context(conv_store)
+    assert [context["status"][s] for s in ("roles", "markets", "languages")] == ["filled"] * 3
+    assert context["facts"] == {"markets": "Austria", "languages": "English C1, German B2"}
+    assert context["notes"] == {"roles": "Coach, write to [email]", "languages": "English"}
 
 
-def test_extract_facts_are_cut_to_the_room_left_in_a_full_slot(svc, clock, telegram, turns, conv_store, caplog):
+def test_extract_facts_are_notes_cut_to_their_own_room(svc, clock, telegram, turns, conv_store, caplog):
     start_interview(svc, clock, telegram)
     existing = "x" * (MAX_SLOT_FACTS_CHARS - 10)
     answer(svc, clock, existing)  # long answer: one turn call (default reply) then the next question
-    turns.add_extract(ExtractReply(covers=["roles"], facts={"roles": "CVFACT" * 10}))
+    turns.add_extract(ExtractReply(covers=["roles"], facts={"roles": "CVFACT" * 300}))
     upload(svc, telegram, b"Experience\n" + b"plain text CV body\n" * 30, name="cv.txt", mime="text/plain")
     drain(svc, clock)
     svc.on_callback(callback(cv_data(telegram, "send")))
     caplog.set_level(logging.INFO)
     drain(svc, clock)
-    roles = iv_context(conv_store)["facts"]["roles"]
-    assert roles.startswith(existing) and len(roles) == MAX_SLOT_FACTS_CHARS
-    assert "CVFACT" not in caplog.text
+    context = iv_context(conv_store)
+    assert context["facts"]["roles"] == existing  # the user's answer is never cut or crowded out
+    assert context["notes"]["roles"] == ("CVFACT" * 300)[:MAX_SLOT_NOTES_CHARS]
+    assert context["status"]["roles"] == "filled"  # answered already: no confirm step for it
+    assert "1 facts cut" in caplog.text and "CVFACT" not in caplog.text
 
 
 def test_failed_extract_keeps_the_cv_and_retry_reads_it_again(svc, clock, telegram, turns, conv_store, db):
@@ -2321,8 +2387,9 @@ def test_failed_extract_keeps_the_cv_and_retry_reads_it_again(svc, clock, telegr
     drain(svc, clock)
     assert len(turns.extract_calls) == 2 and turns.extract_calls[1]["text"] == turns.extract_calls[0]["text"]
     context = iv_context(conv_store)
-    assert context["facts"]["markets"] == "Germany" and context["status"]["markets"] == "filled"
+    assert context["notes"]["markets"] == "Germany" and context["status"]["markets"] == "noted"
     assert context["current"] == "roles" and context["asked_count"] == 1  # still the open first question
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["roles"])  # asked again, uncounted
     assert svc._cv is None and turns.draft_calls == []
     # with the CV gone, Retry drafts again (the single dispatch point)
     assert svc.on_callback(callback(f"iv:{nonce}:retry")) == []
@@ -2345,9 +2412,26 @@ def test_txt_during_the_interview_takes_the_cv_path(svc, clock, telegram, turns,
     drain(svc, clock)
     assert "[email]" in turns.extract_calls[0]["text"]
     context = iv_context(conv_store)
-    assert context["nonce"] == nonce and context["facts"] == {"markets": "Germany"}
+    assert context["nonce"] == nonce and context["notes"] == {"markets": "Germany"} and context["facts"] == {}
     assert context["current"] == "roles" and context["asked_count"] == 1
     assert translator.calls == []
+
+
+def test_cv_noting_the_open_question_asks_its_confirm_step_uncounted(svc, clock, telegram, turns, conv_store):
+    nonce = start_interview(svc, clock, telegram)  # roles asked, not answered yet
+    turns.add_extract(ExtractReply(covers=["roles"], facts={"roles": "past job titles: team lead"}))
+    upload(svc, telegram, b"Experience\n" + b"plain text CV body\n" * 30, name="cv.txt", mime="text/plain")
+    drain(svc, clock)
+    svc.on_callback(callback(cv_data(telegram, "send")))
+    drain(svc, clock)
+    context = iv_context(conv_store)
+    assert context["current"] == "roles" and context["asked_count"] == 1
+    assert sent(telegram)[-1].startswith("The jobs you are looking for: I noted “past job titles: team lead”.")
+    assert svc._interview[111] == (nonce, "roles")
+    answer(svc, clock, "Team lead or engineering manager")
+    context = iv_context(conv_store)
+    assert context["facts"]["roles"] == "Team lead or engineering manager" and context["status"]["roles"] == "filled"
+    assert sent(telegram)[-1] == conv.esc(QUESTIONS["markets"])
 
 
 def test_txt_over_20_kb_during_the_interview_is_refused(svc, clock, telegram):

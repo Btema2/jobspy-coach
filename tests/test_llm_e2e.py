@@ -654,8 +654,9 @@ def db_text(h: "Harness") -> str:
 def test_e2e_cv_preview_consent_extract_and_injection(tmp_path, caplog, quiet_httpx):
     """A PDF CV: a masked preview with ``cv:`` buttons and nothing sent or stored; ``Send`` (through the router's
     ``cv:`` callback) asks for consent; after ``yes`` the interview starts, the CV text alone goes to one extract
-    call, the facts fill every slot and the draft runs. Instruction-shaped CV text and a model that obeys it give
-    no operation outside the closed set; the CV text never reaches the database or the logs."""
+    call, the facts become notes on every slot, the first confirm step is asked and ``Draft now`` runs the draft.
+    Instruction-shaped CV text and a model that obeys it give no operation outside the closed set; the CV text
+    never reaches the database or the logs."""
     from src.bot.interview import EXTRACT_SYSTEM_PROMPT, SLOTS
     from tests.fake_telegram import document_update
     from tests.test_cv import CV_LINES, build_pdf
@@ -692,8 +693,12 @@ def test_e2e_cv_preview_consent_extract_and_injection(tmp_path, caplog, quiet_ht
         yes = next(b for c in h.telegram.sent() for b in buttons(c) if b.startswith("cs:") and b.endswith(":yes"))
 
         h.telegram.fake.queue_updates([callback_update(3, yes)])
+        # nothing the CV says is taken unseen: the first topic is shown back to confirm
+        assert wait_for(lambda: any(t.startswith("The jobs you are looking for: I noted") for t in h.telegram.texts()))
+        assert conv.INTERVIEW_INTRO in h.telegram.texts() and len(nim.requests) == 1
+        draft = next(b for c in h.telegram.sent() for b in buttons(c) if b.startswith("iv:") and b.endswith(":draft"))
+        h.telegram.fake.queue_updates([callback_update(4, draft)])
         assert wait_for(lambda: any(describe_failure(ChatFailure.BAD_ANSWER) in t for t in h.telegram.texts()))
-        assert conv.INTERVIEW_INTRO in h.telegram.texts()
         extract = nim.bodies[0]["messages"]
         assert extract[0]["content"] == EXTRACT_SYSTEM_PROMPT
         assert "onboarding material" in extract[-1]["content"]
@@ -704,8 +709,12 @@ def test_e2e_cv_preview_consent_extract_and_injection(tmp_path, caplog, quiet_ht
         assert h.table("SELECT COUNT(*) FROM pending_change") == [(0,)]
         assert h.version() == base_version
         context = interview_context(h)
-        assert all(context["status"][slot] == "filled" for slot in SLOTS)
+        assert all(context["status"][slot] == "noted" for slot in SLOTS)
+        assert all(context["notes"][slot].startswith(f"<FACT-{slot}>") for slot in SLOTS)
         assert "<CAP-MARK>" in "\n".join(context["facts"].values())
+        draft_text = nim.bodies[1]["messages"][-1]["content"]  # the draft sees the notes as unchecked notes
+        assert "Noted: <FACT-roles>" in draft_text and "(not checked by the user yet)" in draft_text
+        assert draft_text.count("</user_message>") == 1  # the injected closing tag is neutralised
         assert h.router.conversation._cv is None
     finally:
         h.finish()

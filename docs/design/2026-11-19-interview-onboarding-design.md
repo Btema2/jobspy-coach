@@ -5,6 +5,10 @@ resolved below). Branch: `feature/onboarding-interview`, stacked on `feature/llm
 Builds on `2026-11-18-generic-profile-and-bot-design.md` (Branches 1-5, all implemented). `AGENTS.md` sections 2,
 3.C.4, 3.C.8, 3.D, 3.E and 3.G stay binding; this change updates them (section 10).
 
+Amended 2026-12-14 by `2026-12-14-interview-confirm-noted-topics-design.md`: topics covered by another answer or a CV
+are no longer skipped (turn loop step 4, the CV section) but become `noted` and get a confirm step; `covers` now carries
+the answer's exact words; follow-ups never crowd out a topic not asked yet.
+
 ## 1. Why
 
 Feedback from a first hands-on test of the bot:
