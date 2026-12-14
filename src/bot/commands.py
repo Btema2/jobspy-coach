@@ -718,7 +718,8 @@ class CommandRouter:
             head = (
                 f"checked: {rebucket.checked}, changed: {rebucket.changed}, "
                 f"skipped (missing stored fields): {rebucket.skipped_missing}, to digest: {rebucket.to_digest}, "
-                f"to dismissed: {rebucket.to_dismissed}, too old: {rebucket.too_old}"
+                f"to dismissed: {rebucket.to_dismissed}, too old: {rebucket.too_old}, "
+                f"no facts (location/language not re-decided): {rebucket.no_facts}"
             )
             samples = rebucket.samples
         else:

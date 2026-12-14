@@ -429,6 +429,7 @@ def test_requeue_thresholds_reports_a_non_zero_rebucket(router, db, store):
         )
     reply = send(router, "/requeue thresholds")
     assert "checked: 1, changed: 1, skipped (missing stored fields): 0, to digest: 1, to dismissed: 0" in reply
+    assert "too old: 0, no facts (location/language not re-decided): 0" in reply
     assert "  - &lt;b&gt;Scored&lt;/b&gt;" in reply and "<b>" not in reply
     assert db.get_job_by_id(job_id).notification_status == "pending"
 

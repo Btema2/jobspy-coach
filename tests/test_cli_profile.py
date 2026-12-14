@@ -406,6 +406,7 @@ def test_requeue_thresholds_cli(isolated):
     dry = runner.invoke(app, ["requeue", "--thresholds", "--dry-run"])
     assert dry.exit_code == 0, dry.output
     assert "changed: 1" in dry.output and "to digest: 1" in dry.output
+    assert "no facts (location/language not re-decided): 0" in dry.output
     assert db.get_job_by_id(job_id).notification_status == "dismissed"
 
     live = runner.invoke(app, ["requeue", "--thresholds"])
