@@ -199,7 +199,7 @@ def _json_list(val: Any) -> List[Any]:
     return decoded if isinstance(decoded, list) else []
 
 
-def _fact_dicts(items: Any) -> List[Dict[str, Any]]:
+def fact_dicts(items: Any) -> List[Dict[str, Any]]:
     """Required-language facts (pydantic models or dicts) as plain dicts."""
     out: List[Dict[str, Any]] = []
     for item in items if isinstance(items, list) else []:
@@ -428,7 +428,7 @@ class Database:
         # new evaluation never keeps an old one's values.
         work_mode = _opt_str(getattr(eval_result, "work_mode", None))
         languages = (
-            json.dumps(_fact_dicts(getattr(eval_result, "required_languages", None)), ensure_ascii=False)
+            json.dumps(fact_dicts(getattr(eval_result, "required_languages", None)), ensure_ascii=False)
             if work_mode is not None else None
         )
         language_verdict = _opt_str(getattr(eval_result, "language_verdict", None))

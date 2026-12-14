@@ -74,7 +74,7 @@ from src.scraper.jobspy_scraper import JobSpyScraper
 from src.scraper.outcome import STATUS_EMPTY, STATUS_FAILED, STATUS_OK, ScrapeOutcome
 from src.scraper.query_catalog import SearchQuery, query_key
 from src.scraper.version_checker import check_jobspy_update
-from src.storage.db import STALE_PENDING_DAYS, Database
+from src.storage.db import STALE_PENDING_DAYS, Database, fact_dicts
 from src.storage.models import JobPosting
 
 logger = logging.getLogger(__name__)
@@ -111,11 +111,8 @@ def _copy_fit_fields(job: JobPosting, eval_res: Any) -> None:
 
     job.eval_work_mode = text("work_mode")
     job.eval_office_city = text("office_city") if job.eval_work_mode is not None else None
-    languages = getattr(eval_res, "required_languages", None)
     job.eval_required_languages = (
-        [item.model_dump() if hasattr(item, "model_dump") else dict(item)
-         for item in languages if hasattr(item, "model_dump") or isinstance(item, dict)]
-        if job.eval_work_mode is not None and isinstance(languages, list) else []
+        fact_dicts(getattr(eval_res, "required_languages", None)) if job.eval_work_mode is not None else []
     )
     job.eval_location_verdict = text("location_verdict")
     job.eval_location_reason = text("location_reason")
