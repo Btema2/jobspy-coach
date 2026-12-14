@@ -215,6 +215,32 @@ def _migration_6_bot_members(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "bot_state", "paired_name", "TEXT")
 
 
+def _migration_7_health_log(conn: sqlite3.Connection) -> None:
+    # One row per daemon cycle (the morning message and the health alerts read it; pruned after 30 days) and a
+    # small key/value table (the time of the last morning message). Times are UTC ISO strings.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cycle_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            skip_reason TEXT,
+            calls_ok INTEGER NOT NULL DEFAULT 0,
+            calls_empty INTEGER NOT NULL DEFAULT 0,
+            calls_failed INTEGER NOT NULL DEFAULT 0,
+            boards TEXT,
+            new_jobs INTEGER NOT NULL DEFAULT 0,
+            prefiltered INTEGER NOT NULL DEFAULT 0,
+            evaluated INTEGER NOT NULL DEFAULT 0,
+            wow_sent INTEGER NOT NULL DEFAULT 0,
+            ai_state TEXT NOT NULL DEFAULT 'idle',
+            error TEXT)
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cycle_log_started ON cycle_log(started_at)")
+    conn.execute("CREATE TABLE IF NOT EXISTS health_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "foundations", _migration_1_foundations),
     (2, "profile_core", _migration_2_profile_core),
@@ -222,6 +248,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (4, "bot_core", _migration_4_bot_core),
     (5, "llm_layer", _migration_5_llm_layer),
     (6, "bot_members", _migration_6_bot_members),
+    (7, "health_log", _migration_7_health_log),
 ]
 
 
