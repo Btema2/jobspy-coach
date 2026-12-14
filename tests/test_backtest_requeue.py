@@ -319,6 +319,13 @@ def test_apply_rebucket_guards_status(db):
     assert db.apply_rebucket([]) == 0
 
 
+def test_apply_rebucket_ids_names_the_rows_written(db):
+    sent_id = _evaluated(db, 1, status="digest_sent")
+    pending_id = _evaluated(db, 2)
+    assert db.apply_rebucket_ids([(sent_id, 1.0, "dismissed"), (pending_id, 1.0, "dismissed")]) == {pending_id}
+    assert db.apply_rebucket_ids([]) == set()
+
+
 def test_rebucket_skips_rows_older_than_the_pending_expiry_window(db):
     old_id = _evaluated(db, 1, raw=7.0, score=3.0, status="dismissed")
     old_pending = _evaluated(db, 2, raw=7.0, score=7.0)
@@ -370,12 +377,13 @@ def test_rebucket_redecides_location_from_stored_facts(db):
     assert (row.eval_work_mode, row.eval_office_city) == ("onsite", "München")  # facts untouched
 
     result = rebucket_evaluated(db, _fit_policy(cities=("Munich",)))
-    assert (result.changed, result.to_digest) == (1, 1)
+    assert (result.changed, result.to_digest, result.details_updated) == (1, 1, 0)
     row = _row(db, job_id)
     assert (row.eval_score, row.notification_status, row.eval_is_wow) == (9.0, "pending", False)
     assert (row.eval_location_verdict, row.eval_location_reason, row.eval_reject_cause) == ("ok", "city_ok", None)
 
-    assert rebucket_evaluated(db, _fit_policy(cities=("Munich",))).changed == 0
+    again = rebucket_evaluated(db, _fit_policy(cities=("Munich",)))
+    assert (again.changed, again.details_updated) == (0, 0)
 
 
 def test_rebucket_clears_verdicts_when_preferences_are_emptied(db):
@@ -385,7 +393,9 @@ def test_rebucket_clears_verdicts_when_preferences_are_emptied(db):
     assert _row(db, job_id).eval_location_verdict == "ok"
 
     result = rebucket_evaluated(db, _policy())
-    assert (result.changed, result.no_facts) == (1, 0)
+    # only the verdict columns change: written, but not counted as a moved job
+    assert (result.changed, result.details_updated, result.no_facts) == (0, 1, 0)
+    assert (result.to_digest, result.to_dismissed, result.samples) == (0, 0, ())
     row = _row(db, job_id)
     assert (row.eval_location_verdict, row.eval_location_reason) == (None, None)
     assert row.eval_score == 9.0 and row.eval_work_mode == "remote"
@@ -437,9 +447,27 @@ def test_rebucket_counts_rows_without_facts_and_still_rebuckets_them(db):
 def test_rebucket_writes_the_reject_cause_of_older_rows(db):
     job_id = _evaluated(db, 1, raw=8.0, score=2.0, reject=True, status="dismissed")
     result = rebucket_evaluated(db, _policy())
-    assert result.changed == 1
+    # the first re-score after the upgrade only fills in the cause: no job moved
+    assert (result.changed, result.details_updated, result.to_digest, result.to_dismissed) == (0, 1, 0, 0)
+    assert result.samples == ()
     assert _row(db, job_id).eval_reject_cause == "dealbreaker"
-    assert rebucket_evaluated(db, _policy()).changed == 0
+    again = rebucket_evaluated(db, _policy())
+    assert (again.changed, again.details_updated) == (0, 0)
+
+
+def test_rebucket_counts_moved_rows_and_explanation_updates_apart(db):
+    moved = _evaluated(db, 1, raw=7.0, score=7.0, title="Moved role")
+    details = _evaluated(db, 2, raw=8.0, score=2.0, reject=True, status="dismissed", title="Cause only")
+
+    dry = rebucket_evaluated(db, _policy(digest_threshold=7.5), dry_run=True)
+    assert (dry.changed, dry.details_updated, dry.to_dismissed, dry.samples) == (1, 1, 1, ("Moved role",))
+    assert _row(db, details).eval_reject_cause is None
+
+    result = rebucket_evaluated(db, _policy(digest_threshold=7.5))
+    assert (result.checked, result.changed, result.details_updated) == (2, 1, 1)
+    assert (result.to_digest, result.to_dismissed, result.samples) == (0, 1, ("Moved role",))
+    assert _row(db, moved).notification_status == "dismissed"
+    assert _row(db, details).eval_reject_cause == "dealbreaker"
 
 
 def test_rebucket_with_facts_respects_status_and_window(db):

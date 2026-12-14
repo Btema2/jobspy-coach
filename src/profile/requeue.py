@@ -37,6 +37,8 @@ class RebucketResult:
     samples: Tuple[str, ...]
     too_old: int = 0
     no_facts: int = 0  # rows without stored facts while a preference is set: location / language not re-decided
+    # Rows whose score and status stayed but whose verdicts or reject cause changed (written, not counted above).
+    details_updated: int = 0
 
 
 def requeue_prefiltered(
@@ -79,10 +81,16 @@ def rebucket_evaluated(
     older than ``max_age_days`` are only counted (``too_old``): a revived one would expire at the next digest.
     Rows without stored facts are still re-bucketed (thresholds, title rules); while a preference is set they
     are counted as ``no_facts``, because their location and language cannot be re-decided.
+
+    ``changed``, ``to_digest``, ``to_dismissed`` and ``samples`` cover only rows whose score or status changed;
+    a row whose only change is its verdicts or reject cause (e.g. the first re-score after an upgrade) is
+    written too, but counted as ``details_updated``, so the user is never told that jobs moved when none did.
     """
     rows = db.get_rebucket_candidates(max_age_days)
     too_old = db.count_rebucket_older_than(max_age_days)
     changes: List[Tuple[int, float, str, Dict[str, Any]]] = []
+    moved: List[int] = []
+    details: List[int] = []
     samples: List[str] = []
     skipped = to_digest = to_dismissed = no_facts = 0
     for job in rows:
@@ -115,18 +123,28 @@ def rebucket_evaluated(
         columns["eval_reject_cause"] = reject_cause(
             hard_reject=job.eval_hard_reject, raw=job.eval_raw_score, title_reason=title_reason, fit=fit
         )
-        if score == job.eval_score and status == job.notification_status and columns == _stored_columns(job):
+        same_bucket = score == job.eval_score and status == job.notification_status
+        if same_bucket and columns == _stored_columns(job):
             continue
         changes.append((job.id, score, status, columns))
+        if same_bucket:
+            details.append(job.id)
+            continue
+        moved.append(job.id)
         if status == "pending":
             to_digest += 1
         else:
             to_dismissed += 1
         if len(samples) < SAMPLE_LIMIT:
             samples.append(job.title)
-    changed = len(changes) if dry_run else db.apply_rebucket(changes)
+    if dry_run:
+        changed, details_updated = len(moved), len(details)
+    else:
+        written = db.apply_rebucket_ids(changes)
+        changed = sum(1 for job_id in moved if job_id in written)
+        details_updated = sum(1 for job_id in details if job_id in written)
     return RebucketResult(
-        len(rows), changed, skipped, to_digest, to_dismissed, tuple(samples), too_old, no_facts
+        len(rows), changed, skipped, to_digest, to_dismissed, tuple(samples), too_old, no_facts, details_updated
     )
 
 

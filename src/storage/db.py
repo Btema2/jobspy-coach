@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
 
 from src.health.records import (
     CYCLE_LOG_KEEP_DAYS,
@@ -882,8 +882,12 @@ class Database:
         re-bucketed row never sends an instant alert) and the status guard in the ``WHERE`` keeps rows that
         were alerted or expired meanwhile untouched. The extracted facts are never changed here.
         """
+        return len(self.apply_rebucket_ids(changes))
+
+    def apply_rebucket_ids(self, changes: Sequence[Tuple[Any, ...]]) -> Set[Any]:
+        """``apply_rebucket``, returning the ids of the rows actually updated (the status guard may skip some)."""
         if not changes:
-            return 0
+            return set()
         prepared = []
         for change in changes:
             job_id, score, status = change[:3]
@@ -895,15 +899,16 @@ class Database:
                 columns["eval_language_checks"] = json.dumps(columns["eval_language_checks"], ensure_ascii=False)
             prepared.append((job_id, score, status, columns))
         now_str = datetime.now(timezone.utc).isoformat()
-        updated = 0
+        updated: Set[Any] = set()
         with self._get_connection() as conn:
             for job_id, score, status, columns in prepared:
                 extra = "".join(f", {name} = ?" for name in columns)
-                updated += conn.execute(
+                if conn.execute(
                     f"""UPDATE jobs SET eval_score = ?, notification_status = ?, eval_is_wow = 0, updated_at = ?{extra}
                     WHERE id = ? AND eval_status = 'evaluated' AND notification_status IN ('pending', 'dismissed')""",
                     (score, status, now_str, *columns.values(), job_id),
-                ).rowcount
+                ).rowcount:
+                    updated.add(job_id)
             conn.commit()
         return updated
 

@@ -380,7 +380,8 @@ def requeue(
             f"{prefix}checked: {rebucket.checked}, changed: {rebucket.changed}, "
             f"skipped (missing stored fields): {rebucket.skipped_missing}, to digest: {rebucket.to_digest}, "
             f"to dismissed: {rebucket.to_dismissed}, too old: {rebucket.too_old}, "
-            f"no facts (location/language not re-decided): {rebucket.no_facts}",
+            f"no facts (location/language not re-decided): {rebucket.no_facts}, "
+            f"explanations updated: {rebucket.details_updated}",
             markup=False,
             soft_wrap=True,
         )
