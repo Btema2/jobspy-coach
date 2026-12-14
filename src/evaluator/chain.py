@@ -3,8 +3,9 @@
 ``ProviderChainEvaluator.evaluate_job(job)`` is synchronous and thread-safe; one
 shared instance serves every worker thread. It takes no alert thresholds and
 never sets ``is_wow`` (the daemon derives that from the final score). Per-call behaviour (prompt, bonus,
-non-core cap, title rules, remote line) comes from an optional ``ScoringPolicy``; without one a lazily
-built no-profile default is used.
+non-core cap, title rules, remote line, and in fact mode the location and language decision from the
+extracted facts) comes from an optional ``ScoringPolicy``; without one a lazily built no-profile default is
+used. Worker threads only compute here: storing the facts and verdicts is the daemon thread's job.
 
 Breaker accounting lives HERE and only here. For every provider the chain calls
 ``breaker.allow()`` once; only when that returned True does it settle the breaker,
@@ -64,9 +65,13 @@ from src.evaluator.scoring import (  # noqa: F401  (constants re-exported for ex
     DIGEST_MAX_SCORE,
     REJECT_CAP,
     ScoringPolicy,
+    decide_fit,
+    facts_from_result,
     final_score,
+    fit_columns,
     found_with_remote_filter,
     no_profile_policy,
+    reject_cause,
     remote_label,
 )
 from src.filters.rules import match_title
@@ -260,6 +265,24 @@ class ProviderChainEvaluator:
         title_reason = hit.reason if hit else None
         if result.matches_bonus_criteria and not policy.bonus_enabled:
             logger.debug("Model set matches_bonus_criteria but no bonus criteria are configured; bonus ignored")
+        # Fact mode: code decides location and languages from the extracted facts. Outside it the facts are
+        # cleared, so nothing is stored that no preference asked for.
+        fit = None
+        if policy.extracts_facts:
+            facts = facts_from_result(result)
+            result.work_mode = facts.work_mode
+            result.office_city = facts.office_city
+            fit = decide_fit(
+                facts,
+                location=job.location,
+                remote_verified=job.remote_status == "verified",
+                source_query=job.source_query,
+                policy=policy,
+            )
+        else:
+            result.work_mode = None
+            result.office_city = None
+            result.required_languages = []
         final = final_score(
             raw,
             hard_reject=result.hard_reject,
@@ -267,6 +290,7 @@ class ProviderChainEvaluator:
             is_core_role=result.is_core_role,
             title_reason=title_reason,
             policy=policy,
+            fit=fit,
         )
         if title_reason and not result.hard_reject and raw > REJECT_CAP:
             result.reasoning = f"{result.reasoning} [Title safety net: {title_reason}; score capped at {REJECT_CAP}]"
@@ -282,6 +306,7 @@ class ProviderChainEvaluator:
                 is_core_role=True,
                 title_reason=title_reason,
                 policy=policy,
+                fit=fit,
             )
             if uncapped > cap:
                 logger.info(
@@ -289,6 +314,23 @@ class ProviderChainEvaluator:
                     "(is_core_role=false, capped at %g)",
                     job.title, float(result.score), cap, cap,
                 )
+
+        # Pipeline fields: never trusted from the model, always overwritten.
+        columns = fit_columns(fit)
+        result.location_verdict = columns["eval_location_verdict"]
+        result.location_reason = columns["eval_location_reason"]
+        result.language_verdict = columns["eval_language_verdict"]
+        result.language_checks = columns["eval_language_checks"] or []
+        result.reject_cause = reject_cause(
+            hard_reject=result.hard_reject, raw=raw, title_reason=title_reason, fit=fit
+        )
+        result.fit = fit
+        if fit is not None and (fit.reject or fit.check_location or fit.stretch):
+            logger.info(
+                "Fit: %r location=%s (%s) language=%s raw model score %.1f, final score %g%s",
+                job.title, fit.location, fit.location_reason, fit.language, raw, final,
+                " (no WOW)" if not fit.reject else "",
+            )
 
         result.score = final
         result.is_wow = False  # decided by the daemon from the final score, never by the model

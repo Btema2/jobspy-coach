@@ -989,3 +989,100 @@ def test_build_chain_from_settings_forwards_the_env_thresholds():
     chain = build_chain_from_settings(settings, system_prompt="p")
     policy = chain._get_default_policy()
     assert (policy.wow_threshold, policy.digest_threshold, policy.core_cap) == (9.0, 7.0, 8.9)
+
+
+# ---------- fact mode: location and languages decided in code ----------
+
+from src.profile.snapshot import CandidateLanguage, WorkLocations  # noqa: E402
+
+LISBON_ONLY = ScoringPolicy(
+    system_prompt="P", core_cap=8.4, work_locations=WorkLocations(("Lisbon",), ("portugal",), "check")
+)
+LANGUAGES = ScoringPolicy(
+    system_prompt="P", core_cap=8.4,
+    candidate_languages=(CandidateLanguage("en", "C1"), CandidateLanguage("de", "B1")),
+)
+
+
+def _evaluate(policy, job=None, **overrides):
+    nim = FakeProvider("nim", [payload(**overrides)])
+    return make_chain(nim).evaluate_job(job or make_job(), policy=policy)
+
+
+def test_fact_mode_location_mismatch_rejects_and_logs(caplog):
+    job = make_job(title="Product Designer", location="Munich, Germany", description="SECRET DESCRIPTION " * 20)
+    with caplog.at_level(logging.INFO, logger="src.evaluator.chain"):
+        result = _evaluate(LISBON_ONLY, job, score=9.0, is_core_role=True, work_mode="onsite")
+    assert result.score == 2.0 and result.raw_score == 9.0
+    assert (result.location_verdict, result.location_reason) == ("mismatch", "city_outside")
+    assert result.language_verdict is None and result.language_checks == []
+    assert result.reject_cause == "location"
+    assert result.fit is not None and result.fit.reject is True
+    assert result.work_mode == "onsite" and result.office_city is None
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Fit:")]
+    assert len(lines) == 1
+    assert "'Product Designer'" in lines[0] and "mismatch" in lines[0] and "city_outside" in lines[0]
+    assert "final score 2" in lines[0]
+    assert "SECRET" not in caplog.text
+
+
+def test_fact_mode_language_stretch():
+    result = _evaluate(
+        LANGUAGES, score=9.0, is_core_role=True, work_mode="remote",
+        required_languages=[{"code": "German", "level": "B2", "quote": "German B2"},
+                            {"code": "en", "level": "fluent"}],
+    )
+    assert result.score == 8.0
+    assert result.language_verdict == "stretch"
+    assert result.language_checks == [
+        {"code": "de", "need": "B2", "have": "B1", "verdict": "stretch"},
+        {"code": "en", "need": "B2", "have": "C1", "verdict": "ok"},
+    ]
+    assert result.location_verdict is None and result.reject_cause is None
+    assert [(f.code, f.level) for f in result.required_languages] == [("de", "B2"), ("en", "B2")]
+    assert result.fit.stretch is True
+
+
+def test_fact_mode_missing_facts_read_as_unknown_work_mode():
+    result = _evaluate(LISBON_ONLY, make_job(location="Remote"), score=10.0, is_core_role=True)
+    assert result.work_mode == "unknown"
+    assert (result.location_verdict, result.location_reason) == ("unclear", "unknown_no_city")
+    assert result.score == 8.4  # check: never WOW
+    assert result.reject_cause is None
+
+
+def test_fact_mode_uses_board_remote_and_source_query():
+    job = make_job(location="Remote", remote_status="verified",
+                   source_query="role=Designer;term=Designer;market=Portugal;country=portugal|indeed")
+    result = _evaluate(LISBON_ONLY, job, score=9.0, is_core_role=True, work_mode="unknown")
+    assert (result.location_verdict, result.location_reason) == ("ok", "remote_ok")
+    assert result.score == 9.0
+
+
+def test_outside_fact_mode_facts_are_cleared_and_pipeline_fields_overwritten():
+    result = _evaluate(
+        ScoringPolicy(system_prompt="P"), score=7.0, work_mode="hybrid", office_city="Lisbon",
+        required_languages=[{"code": "en", "level": "C1"}],
+        location_verdict="ok", location_reason="city_ok", language_verdict="ok",
+        language_checks=[{"code": "en"}], reject_cause="location",
+    )
+    assert (result.work_mode, result.office_city, result.required_languages) == (None, None, [])
+    assert (result.location_verdict, result.location_reason, result.language_verdict) == (None, None, None)
+    assert result.language_checks == [] and result.reject_cause is None and result.fit is None
+
+
+def test_reject_cause_outside_fact_mode():
+    policy = ScoringPolicy(system_prompt="P")
+    assert _evaluate(policy, score=9.0, hard_reject=True).reject_cause == "dealbreaker"
+    assert _evaluate(policy, score=1.5).reject_cause == "dealbreaker"
+    assert _evaluate(policy, score=7.0).reject_cause is None
+    assert _evaluate(ScoringPolicy(system_prompt="P", rules=None), make_job(title="Scrum Master"),
+                     score=7.0).reject_cause == "title"
+
+
+def test_fit_ok_does_not_log(caplog):
+    job = make_job(location="Lisbon, Portugal")
+    with caplog.at_level(logging.INFO, logger="src.evaluator.chain"):
+        result = _evaluate(LISBON_ONLY, job, score=9.0, is_core_role=True, work_mode="hybrid")
+    assert result.score == 9.0 and result.location_verdict == "ok"
+    assert not [r for r in caplog.records if r.getMessage().startswith("Fit:")]
