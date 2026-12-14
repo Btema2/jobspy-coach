@@ -70,7 +70,13 @@ _PROVINCE_WORDS_RE = re.compile(r"(?<!\w)(?:woj\.|wojewodztwo|voivodeship)(?!\w)
 _PROVINCE_ONLY_RE = re.compile(r"^(?:woj\.|wojewodztwo)(?:\s|$)|(?:^|\s)(?:voivodeship|wojewodztwo)$")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _REMOTE_ONLY_SUFFIX_RE = re.compile(r"\s*\(\s*remote only\s*\)\s*$", re.IGNORECASE)
-_US_STATE_RE = re.compile(r"[A-Z]{2}")  # python-jobspy writes US jobs as "City, ST"
+# python-jobspy writes US jobs as "City, ST"; only a real state code (the 50 states and DC) makes that form the
+# USA, so "Remote, EU", "Lisbon, PT" or "Vienna, AT" are not read as the USA.
+US_STATE_CODES = frozenset({
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA",
+    "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
+    "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "DC",
+})
 US_COUNTRY = "usa"
 
 
@@ -150,8 +156,8 @@ def job_city(location: Optional[str]) -> Optional[str]:
 def location_country(location: Optional[str]) -> Optional[str]:
     """The country the location text itself names (no city table, no query): a comma segment (or a
     parenthetical) that is exactly a country name or alias, last segment first; else python-jobspy's US form
-    ``"City, ST"`` (exactly two segments, the last two upper-case letters) -> ``usa``, so ``"Dublin, OH"`` is
-    never Ireland."""
+    ``"City, ST"`` (exactly two segments, the last a US state code from ``US_STATE_CODES``) -> ``usa``, so
+    ``"Dublin, OH"`` is never Ireland."""
     text = location or ""
     segments = [part.strip() for part in _PAREN_RE.sub(" ", text).split(",")]
     candidates = list(reversed(segments))
@@ -161,7 +167,7 @@ def location_country(location: Optional[str]) -> Optional[str]:
             key = country_key(candidate)
             if key is not None:
                 return key
-    if len(segments) == 2 and segments[0] and _US_STATE_RE.fullmatch(segments[1]):
+    if len(segments) == 2 and segments[0] and segments[1] in US_STATE_CODES:
         return US_COUNTRY
     return None
 

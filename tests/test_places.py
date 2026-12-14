@@ -196,6 +196,13 @@ def test_job_country_prefers_a_country_in_the_location_over_the_city_table():
         ("London, UK", "uk"),  # a country named exactly wins over the US form
         ("London, Ontario, Canada", "canada"),
         ("Remote (Portugal)", "portugal"),
+        ("Austin, TX", "usa"),
+        ("Washington, DC", "usa"),
+        # two upper-case letters that are no US state code: not the US form
+        ("Remote, EU", None),
+        ("Lisbon, PT", None),
+        ("Vienna, AT", None),
+        ("London, ON", None),
         ("Dublin, oh", None),  # lower case: not the US form
         ("Dublin, Columbus, OH", None),  # three segments: not the US form
         ("Lisbon", None),
@@ -205,6 +212,28 @@ def test_job_country_prefers_a_country_in_the_location_over_the_city_table():
 )
 def test_location_country_reads_only_the_location_text(location, expected):
     assert places.location_country(location) == expected
+
+
+def test_us_state_codes_are_the_50_states_and_dc():
+    codes = places.US_STATE_CODES
+    assert isinstance(codes, frozenset) and len(codes) == 51
+    assert {"OH", "TX", "CA", "NY", "DC", "WY"} <= codes
+    assert not {"EU", "PT", "AT", "ON", "UK", "PR"} & codes
+    assert all(len(code) == 2 and code.isupper() for code in codes)
+
+
+def test_a_remote_job_in_a_listed_country_is_not_read_as_the_usa():
+    from src.evaluator.scoring import ScoringPolicy, JobFacts, decide_fit
+    from src.profile.snapshot import WorkLocations
+
+    policy = ScoringPolicy(system_prompt="P", work_locations=WorkLocations((), ("portugal", "austria"), "check"))
+    for location, query in (("Lisbon, PT", None), ("Vienna, AT", None)):
+        fit = decide_fit(JobFacts("remote", None), location=location, remote_verified=False,
+                         source_query=query, policy=policy)
+        assert (fit.location, fit.location_reason) == ("ok", "remote_ok"), location
+    remote_eu = decide_fit(JobFacts("remote", None), location="Remote, EU", remote_verified=False,
+                           source_query=None, policy=policy)
+    assert (remote_eu.location, remote_eu.location_reason) == ("unclear", "remote_country_unknown")
 
 
 def test_job_country_office_city_before_job_city():
