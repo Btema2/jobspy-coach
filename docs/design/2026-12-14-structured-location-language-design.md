@@ -1,6 +1,6 @@
 # Structured work locations and language levels, decided in code — design
 
-Status: in progress (2026-12-14). Branch: `feature/structured-location-language`.
+Status: implemented (2026-12-14). Branch: `feature/structured-location-language`.
 `AGENTS.md` and `README.md` are updated with this change.
 
 Privacy: every example in this file, in tests, in commit messages and in the PR is neutral (Lisbon / Portugal,
@@ -260,3 +260,30 @@ confirmed chat or interview proposal that changes either field) the reply offers
 9. `/locations` accepts partial updates; `none` clears.
 10. Dealbreaker prose is stripped by the translator; persona prose is kept (it is context, not a reject rule).
 11. The quiet-day report is unchanged (its hard-reject count stays the model's flag); `/rejected` is the new view.
+
+Found while implementing:
+
+12. Import cycle: `src/evaluator/__init__` imports the chain, so `rubric.py`, `schemas.py` and `scoring.py` read
+    `src.profile.preferences` names at call time (`from src.profile import preferences`); a subprocess test imports
+    the modules in every order.
+13. A model answer such as `"unknown"`, `"n/a"` or `"none"` for `office_city` is read as no city (otherwise it
+    would count as a city outside the list). The office city is read like a job location (`"Lisbon, Portugal"` ->
+    Lisbon; `"Remote"` -> no city), falling back to the job's city. For `work_mode=unknown` only the job's own city
+    decides, as the table says.
+14. A row with stored facts and no stored cause is not a reject: a stretch can push a score to 2.0 or below without
+    a reject. The older-row rule of `/rejected` (hard reject or score <= 2.0) applies only to rows without facts.
+15. `eval_required_languages` is NULL outside fact mode and `[]` in fact mode with no language;
+    `eval_language_checks` is NULL without a language preference.
+16. Re-score counts: `changed` / `to digest` / `to dismissed` cover rows whose score or bucket changed; rows whose
+    only change is a verdict or the cause (the first re-score after the upgrade fills in older rows' causes) are
+    written and counted as `explanations updated`. Counts come from the rows actually written (the status guard can
+    skip a row that was alerted meanwhile).
+17. `set_work_locations` requires both lists (an omitted list cannot silently clear a value); only `unknown_mode`
+    defaults to `check`. A failing `set_work_locations` / `set_candidate_languages` in an interview draft re-asks
+    the markets / languages question.
+18. City table: 32 generic European cities (a few without aliases, so `job_country` can find a country from the
+    city); a lone province segment (`"woj. mazowieckie"`) is never a city; `job_country` also reads a parenthetical
+    (`"Remote (Portugal)"`).
+19. A language item without a stated level has its own template (`German required, level not stated · you B1
+    (ok)`); a parse error of `/languages` / `/locations` answers `Not applied: <reason>` like other validation
+    replies; `/profile` shows `(unset)` for an empty preference.
