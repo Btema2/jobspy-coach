@@ -1,0 +1,224 @@
+"""Place helpers: folding, the city alias table, job city / country / display (pure, no network)."""
+import ast
+
+import pytest
+
+from src.evaluator import places
+from src.evaluator.places import (
+    CITIES,
+    city_key,
+    display_place,
+    fold_place,
+    job_city,
+    job_country,
+)
+from src.profile.compiler import KNOWN_COUNTRIES, expanded_query_id
+
+
+# --- fold_place ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("  Lisbon  ", "lisbon"),
+        ("MÜNCHEN", "munchen"),
+        ("Łódź", "lodz"),
+        ("Kraków", "krakow"),
+        ("Wrocław", "wroclaw"),
+        ("København", "kobenhavn"),
+        ("Đakovo", "dakovo"),
+        ("Großstadt", "grossstadt"),
+        ("Ærø", "aero"),
+        ("Œuvre", "oeuvre"),
+        ("Diyarbakır", "diyarbakir"),
+        ("București", "bucuresti"),
+        ("Lisbon (Hybrid)", "lisbon"),
+        ("Porto   (on site)  area", "porto area"),
+        ("Genève\t\nCity", "geneve city"),
+        ("", ""),
+    ],
+)
+def test_fold_place(text, expected):
+    assert fold_place(text) == expected
+
+
+# --- the city table --------------------------------------------------------------------------------
+
+
+def test_city_table_countries_are_known_countries():
+    assert len(CITIES) >= 20
+    for name, (country, aliases) in CITIES.items():
+        assert country in KNOWN_COUNTRIES, name
+        assert isinstance(aliases, tuple)
+
+
+def test_city_table_folded_names_do_not_collide():
+    seen = {}
+    for name, (_, aliases) in CITIES.items():
+        for spelling in (name,) + aliases:
+            key = fold_place(spelling)
+            assert seen.setdefault(key, name) == name, spelling
+
+
+def test_places_does_not_import_the_profile_package():
+    tree = ast.parse(open(places.__file__, encoding="utf-8").read())
+    imported = [
+        node.module if isinstance(node, ast.ImportFrom) else alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in (node.names if isinstance(node, ast.Import) else [None])
+    ]
+    assert not any((name or "").startswith("src.profile") for name in imported)
+
+
+# --- city_key --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        ("Kraków", "Cracow"),
+        ("Krakow", "KRAKÓW"),
+        ("München", "Munich"),
+        ("Muenchen", "Munich"),
+        ("Wien", "Vienna"),
+        ("Łódź", "Lodz"),
+        ("Lisboa", "Lisbon"),
+        ("Oporto", "Porto"),
+        ("Köln", "Cologne"),
+        ("Zürich", "Zurich"),
+        ("Genf", "Geneva"),
+        ("Den Haag", "The Hague"),
+        ("Praha", "Prague"),
+        ("Kiev", "Kyiv"),
+        ("Greater Munich Metropolitan Area", "Munich"),
+        ("Lisbon Metropolitan Area", "Lisbon"),
+        ("Greater Lisbon", "Lisbon"),
+        ("Vienna Area", "Wien"),
+        ("Porto Region", "Porto"),
+        ("Frankfurt am Main", "Frankfurt"),
+        ("Wrocław woj. dolnośląskie", "Wroclaw"),
+        ("Łódź województwo łódzkie", "Lodz"),
+    ],
+)
+def test_city_key_folds_aliases_and_suffixes(a, b):
+    assert city_key(a) == city_key(b)
+
+
+def test_city_key_canonical_and_unknown():
+    assert city_key("Cracow") == "krakow"
+    assert city_key("München") == "munich"
+    assert city_key("  Lyon ") == "lyon"
+    assert city_key("Coimbra (Hybrid)") == "coimbra"
+    assert city_key("Lisbon") != city_key("Porto")
+    assert city_key("Masovian Voivodeship") == "masovian"  # a province alone: the word is removed
+    assert city_key("Wrocław woj. dolnośląskie") == "wroclaw"  # a province after the city is cut off
+
+
+# --- job_city --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "location, expected",
+    [
+        ("Lisbon, Lisbon, Portugal", "Lisbon"),
+        ("München, Bayern, Germany", "München"),
+        ("Kraków, Małopolskie, Poland", "Kraków"),
+        ("Vienna, Austria", "Vienna"),
+        ("Porto (Hybrid), Portugal", "Porto"),
+        ("Greater Munich Metropolitan Area", "Munich"),
+        ("Lisbon Metropolitan Area", "Lisbon"),
+        ("Wrocław, woj. dolnośląskie", "Wrocław"),
+        ("Łódź woj. łódzkie", "Łódź"),
+        ("New York, NY, United States", "New York"),
+        ("  Coimbra  ", "Coimbra"),
+    ],
+)
+def test_job_city(location, expected):
+    assert job_city(location) == expected
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        None, "", "   ", "Portugal", "Germany", "Deutschland", "Remote", "remote", "Anywhere", "Worldwide",
+        "Europe", "EMEA", "EU", "Remote, Portugal", "Fully remote", "Home office", "North America",
+        "woj. mazowieckie, Poland", "Masovian Voivodeship, Poland", "(Remote)",
+    ],
+)
+def test_job_city_none_for_countries_regions_and_remote(location):
+    assert job_city(location) is None
+
+
+# --- job_country -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "location, expected",
+    [
+        ("Lisbon, Lisbon, Portugal", "portugal"),
+        ("München, Bayern, Germany", "germany"),
+        ("Kraków, Małopolskie, Poland", "poland"),
+        ("Vienna, Austria", "austria"),
+        ("Portugal", "portugal"),
+        ("Remote, Portugal", "portugal"),
+        ("Remote (Portugal)", "portugal"),
+        ("New York, NY, United States", "usa"),
+        ("Greater Munich Metropolitan Area", "germany"),  # through the city table
+        ("Wrocław, woj. dolnośląskie", "poland"),
+        ("Wien", "austria"),
+        ("Cracow", "poland"),
+        ("Lisboa", "portugal"),
+    ],
+)
+def test_job_country_from_location(location, expected):
+    assert job_country(location, None, None) == expected
+
+
+def test_job_country_prefers_a_country_in_the_location_over_the_city_table():
+    # a city table entry never overrides a country the location states
+    assert job_country("Porto, Spain", None, None) == "spain"
+
+
+def test_job_country_office_city_before_job_city():
+    assert job_country("Remote", "Munich", None) == "germany"
+    assert job_country("Lisbon", "München", None) == "germany"
+    assert job_country("Remote", "Coimbra", None) is None
+
+
+def test_job_country_from_the_source_query():
+    with_country = expanded_query_id("<ROLE>", "<TERM>", "DACH", "austria") + "|indeed"
+    assert job_country("Remote", None, with_country) == "austria"
+
+    market_only = expanded_query_id("<ROLE>", "<TERM>", "Portugal") + "|linkedin"
+    assert job_country("Remote", None, market_only) == "portugal"
+
+    remote_only = expanded_query_id("<ROLE>", "<TERM>", "Portugal (remote only)") + "|google"
+    assert job_country(None, None, remote_only) == "portugal"
+
+    region = expanded_query_id("<ROLE>", "<TERM>", "Europe") + "|linkedin"
+    assert job_country("Remote", None, region) is None
+
+
+@pytest.mark.parametrize("source", [None, "", "Q-1|linkedin", "pinned query|indeed", "role=x|linkedin", "junk"])
+def test_job_country_unusable_source_query(source):
+    assert job_country("Remote", None, source) is None
+
+
+def test_job_country_location_wins_over_source_query():
+    source = expanded_query_id("<ROLE>", "<TERM>", "Portugal") + "|linkedin"
+    assert job_country("Vienna, Austria", None, source) == "austria"
+
+
+# --- display_place ---------------------------------------------------------------------------------
+
+
+def test_display_place():
+    assert display_place("Porto", "Lisbon, Lisbon, Portugal") == "Porto"
+    assert display_place("  ", "Lisbon, Lisbon, Portugal") == "Lisbon"
+    assert display_place(None, "Greater Munich Metropolitan Area") == "Munich"
+    assert display_place(None, "Portugal") == "Portugal"
+    assert display_place(None, "Remote, Deutschland") == "Germany"
+    assert display_place(None, "Remote") is None
+    assert display_place(None, None) is None
