@@ -392,7 +392,8 @@ def test_fit_columns():
 @pytest.mark.parametrize(
     "first",
     ["src.profile.preferences", "src.evaluator.schemas", "src.evaluator.scoring", "src.evaluator.rubric",
-     "src.profile.snapshot", "src.evaluator.places"],
+     "src.profile.snapshot", "src.evaluator.places", "src.i18n", "src.notifier.templates", "src.bot.commands",
+     "src.bot.translator", "src.bot.interview", "src.bot.conversation", "src.cli"],
 )
 def test_no_import_cycle_whatever_is_imported_first(first):
     """``preferences`` imports ``src.evaluator.places`` (running the evaluator package), and the evaluator
@@ -402,6 +403,9 @@ def test_no_import_cycle_whatever_is_imported_first(first):
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent
-    code = f"import {first}; import src.evaluator.scoring, src.evaluator.rubric, src.profile.compiler"
+    code = (
+        f"import {first}; import src.evaluator.scoring, src.evaluator.rubric, src.profile.compiler, "
+        "src.notifier.templates, src.bot.translator, src.bot.interview, src.bot.commands"
+    )
     done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr[-500:]

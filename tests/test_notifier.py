@@ -713,3 +713,150 @@ def test_digest_reaches_every_member(monkeypatch):
 
     assert notifier.send_daily_digest([job], "15.10.2026") == 1
     assert [p["chat_id"] for p in seen] == ["100", "200"]
+
+
+# --- fit lines: work mode, place and language checks of jobs with stored facts ----------------------
+
+
+def _fit_job(n: int = 1, **kw) -> JobPosting:
+    values = dict(
+        dedup_hash=f"fit_{n}", site="linkedin", job_url=f"https://example.com/fit/{n}", title=f"Role {n}",
+        company="Example Co", location="Lisbon, Portugal", description="d", eval_score=8.0,
+        eval_summary_uk="Summary.", eval_reasoning="Reasoning.", eval_work_mode="hybrid",
+        eval_office_city="Lisbon", eval_location_verdict="ok", eval_location_reason="city_ok",
+    )
+    values.update(kw)
+    return JobPosting(**values)
+
+
+def _checks(*items):
+    return [{"code": c, "need": need, "have": have, "verdict": v} for c, need, have, v in items]
+
+
+def test_wow_alert_shows_the_location_and_language_lines_in_english():
+    job = _fit_job(
+        eval_language_verdict="gap",
+        eval_language_checks=_checks(("en", "C1", "C1", "ok"), ("de", "C1", "B1", "gap")),
+        eval_languages=["English", "German"],
+    )
+    text, _ = format_wow_alert(job, lang="en")
+    expected = (
+        "\n🌐 <b>Languages:</b> English, German"
+        "\n📍 Hybrid · Lisbon — in your cities"
+        "\n🗣 German C1 required · you B1 (gap); English C1 required · you C1 (ok)\n\n"
+    )
+    assert expected in text
+
+
+def test_digest_item_carries_the_fit_lines_indented():
+    job = _fit_job(
+        eval_work_mode="remote", eval_office_city=None, location="Portugal",
+        eval_location_verdict="ok", eval_location_reason="remote_ok",
+        eval_language_verdict="stretch", eval_language_checks=_checks(("es", "C1", "B2", "stretch")),
+    )
+    chunk = format_digest_chunks([job], "15.10.2026", lang="en")[0]
+    assert (
+        "   🏢 Example Co | 📍 Portugal\n"
+        "   📍 Remote · Portugal — remote in your countries\n"
+        "   🗣 Spanish C1 required · you B2 (stretch)\n"
+        "   💡 Summary.\n"
+    ) in chunk
+
+
+@pytest.mark.parametrize(
+    "mode,city,location,verdict,reason,line",
+    [
+        ("onsite", "Munich", "Munich, Germany", "mismatch", "city_outside",
+         "📍 On-site · Munich — outside your cities"),
+        ("hybrid", None, "Germany", "unclear", "city_unknown", "📍 Hybrid · Germany — city not stated (check)"),
+        ("unknown", None, "Vienna, Austria", "unclear", "unknown_city_outside",
+         "📍 Work mode not stated · Vienna — outside your cities (check)"),
+        ("unknown", None, "Remote", "unclear", "unknown_no_city", "📍 Work mode not stated — work mode and city unclear (check)"),
+        ("remote", None, "Remote", "mismatch", "remote_not_wanted", "📍 Remote — remote, which you did not choose"),
+        ("remote", None, "Austria", "mismatch", "remote_country_outside", "📍 Remote · Austria — remote outside your countries"),
+        ("remote", None, "Remote", "unclear", "remote_country_unknown", "📍 Remote — remote, country unclear (check)"),
+        ("onsite", "Porto", "Porto", "mismatch", "onsite_not_wanted", "📍 On-site · Porto — office work, which you did not choose"),
+        ("unknown", None, "Porto", "ok", "unknown_city_ok", "📍 Work mode not stated · Porto — in your cities"),
+    ],
+)
+def test_location_line_per_reason(mode, city, location, verdict, reason, line):
+    job = _fit_job(
+        eval_work_mode=mode, eval_office_city=city, location=location,
+        eval_location_verdict=verdict, eval_location_reason=reason,
+    )
+    text, _ = format_wow_alert(job, lang="en")
+    assert "\n" + line + "\n\n" in text
+
+
+def test_language_line_lists_at_most_three_worst_first_and_names_unknown_codes():
+    job = _fit_job(
+        eval_location_verdict=None, eval_location_reason=None, eval_language_verdict="gap",
+        eval_language_checks=_checks(
+            ("en", "B2", "C1", "ok"), ("fr", "B2", "B1", "stretch"), ("xx", None, None, "gap"),
+            ("de", "C1", "A2", "gap"), ("es", None, "native", "ok"),
+        ),
+    )
+    text, _ = format_wow_alert(job, lang="en")
+    line = [ln for ln in text.split("\n") if ln.startswith("🗣 ")]
+    assert line == [
+        "🗣 XX required, level not stated · you — (gap); German C1 required · you A2 (gap); "
+        "French B2 required · you B1 (stretch)"
+    ]
+    assert "📍 Hybrid" not in text  # no location verdict: no location line
+
+
+def test_fit_lines_in_ukrainian():
+    job = _fit_job(
+        eval_language_verdict="stretch",
+        eval_language_checks=_checks(("de", "B2", "B1", "stretch"), ("en", None, "C1", "ok")),
+    )
+    text, _ = format_wow_alert(job)  # unset language: the uk table
+    assert "\n📍 Гібрид · Lisbon — у ваших містах" in text
+    assert "\n🗣 Німецька: потрібно B2 · у вас B1 (на межі); Англійська: потрібна, рівень не вказано · у вас C1 (підходить)" in text
+    chunk = format_digest_chunks([job], "15.10.2026", lang="uk")[0]
+    assert "\n   📍 Гібрид · Lisbon — у ваших містах\n   🗣 Німецька" in chunk
+
+
+def test_fit_lines_escape_the_office_city_and_codes():
+    job = _fit_job(
+        eval_office_city="Lisbon <HQ> & Co", eval_language_verdict="gap",
+        eval_language_checks=_checks(("<b", "C1&", None, "gap")),
+    )
+    text, _ = format_wow_alert(job, lang="en")
+    assert "📍 Hybrid · Lisbon &lt;HQ&gt; &amp; Co — in your cities" in text
+    assert "<HQ>" not in text and "<B" not in text
+    assert "&lt;B C1&amp; required" in text
+    chunk = format_digest_chunks([job], "15.10.2026", lang="en")[0]
+    assert "Lisbon &lt;HQ&gt; &amp; Co" in chunk and "<HQ>" not in chunk
+
+
+def test_no_facts_means_no_fit_lines_even_with_verdicts():
+    plain = _fit_job(eval_work_mode=None)
+    with_facts = _fit_job()
+    for lang in ("en", "uk"):
+        text, _ = format_wow_alert(plain, lang=lang)
+        assert "📍 Hybrid" not in text and "📍 Гібрид" not in text and "🗣" not in text
+        bare = JobPosting(**{**plain.__dict__, "eval_location_verdict": None, "eval_location_reason": None})
+        assert format_wow_alert(bare, lang=lang) == format_wow_alert(plain, lang=lang)
+        assert format_digest_chunks([bare], "1.1", lang=lang) == format_digest_chunks([plain], "1.1", lang=lang)
+        assert format_wow_alert(with_facts, lang=lang)[0] != text
+    no_checks = _fit_job(eval_location_verdict=None, eval_language_verdict="ok", eval_language_checks=[])
+    assert "🗣" not in format_wow_alert(no_checks, lang="en")[0]
+    assert "📍 Hybrid" not in format_wow_alert(no_checks, lang="en")[0]
+
+
+def test_digest_with_fit_lines_still_chunks_within_the_limit():
+    jobs = [
+        _fit_job(
+            n, title="Long role title " * 8, company="Company " * 6, eval_office_city="Lisbon " * 10,
+            eval_summary_uk="Summary sentence. " * 30, eval_language_verdict="gap",
+            eval_language_checks=_checks(("de", "C1", "B1", "gap"), ("fr", "B2", "B1", "stretch"),
+                                         ("en", "C1", "C1", "ok")),
+        )
+        for n in range(40)
+    ]
+    for lang in ("en", "uk"):
+        chunks = format_digest_chunks(jobs, "15.10.2026", lang=lang)
+        assert len(chunks) > 1
+        assert all(len(chunk) <= 3800 for chunk in chunks)
+        assert sum(chunk.count("\n   🗣 ") for chunk in chunks) == 40

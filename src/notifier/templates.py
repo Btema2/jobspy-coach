@@ -1,8 +1,16 @@
 import html
 from typing import Any, Dict, List, Optional, Tuple
-from src.i18n import t
+from src.evaluator.places import display_place
+from src.evaluator.schemas import WORK_MODES
+from src.evaluator.scoring import LOCATION_REASONS
+from src.i18n import language_name, t
 from src.scraper.version_checker import VersionCheckResult
 from src.storage.models import JobPosting
+
+MAX_FIT_LANGUAGES = 3
+_VERDICT_ORDER = {"gap": 0, "stretch": 1, "ok": 2}  # worst first
+WOW_LINE_PREFIX = "\n"
+DIGEST_LINE_PREFIX = "\n   "
 
 
 def _format_salary_val(val: Optional[float]) -> Optional[str]:
@@ -53,6 +61,55 @@ def _truncate_escaped_html(text: str, max_length: int) -> str:
     return truncated.rstrip() + "..."
 
 
+def _location_fit_line(job: JobPosting, lang: Optional[str]) -> Optional[str]:
+    reason = job.eval_location_reason
+    if not job.eval_location_verdict or reason not in LOCATION_REASONS:
+        return None
+    mode = job.eval_work_mode if job.eval_work_mode in WORK_MODES else "unknown"
+    place = display_place(job.eval_office_city, job.location)
+    return t(
+        "fit_location_line",
+        lang,
+        mode=t(f"work_mode_{mode}", lang),
+        place=f" · {html.escape(place)}" if place else "",
+        verdict=t(f"fit_reason_{reason}", lang),
+    )
+
+
+def _language_fit_item(check: Dict[str, Any], lang: Optional[str]) -> str:
+    code, need, have = check.get("code"), check.get("need"), check.get("have")
+    values = dict(
+        name=html.escape(language_name(str(code or ""), lang)),
+        have=html.escape(str(have)) if have else t("fit_have_none", lang),
+        verdict=t(f"fit_verdict_{check['verdict']}", lang),
+    )
+    if not need:
+        return t("fit_language_item_no_level", lang, **values)
+    return t("fit_language_item", lang, need=html.escape(str(need)), **values)
+
+
+def _language_fit_line(job: JobPosting, lang: Optional[str]) -> Optional[str]:
+    checks = job.eval_language_checks if isinstance(job.eval_language_checks, list) else []
+    usable = [c for c in checks if isinstance(c, dict) and c.get("verdict") in _VERDICT_ORDER]
+    if not job.eval_language_verdict or not usable:
+        return None
+    worst_first = sorted(usable, key=lambda c: _VERDICT_ORDER[c["verdict"]])[:MAX_FIT_LANGUAGES]
+    return t("fit_language_line", lang, items="; ".join(_language_fit_item(c, lang) for c in worst_first))
+
+
+def format_fit_lines(job: JobPosting, lang: Optional[str] = None, prefix: str = WOW_LINE_PREFIX) -> str:
+    """Where the job is and how its required languages compare, each line starting with ``prefix``.
+
+    Empty unless the job has stored facts (``eval_work_mode`` set): every other job keeps today's text. The
+    location line needs a location verdict, the language line a language verdict and at least one check (at
+    most ``MAX_FIT_LANGUAGES``, worst first). Every value from the job or the model is escaped.
+    """
+    if job.eval_work_mode is None:
+        return ""
+    lines = [line for line in (_location_fit_line(job, lang), _language_fit_line(job, lang)) if line]
+    return "".join(prefix + line for line in lines)
+
+
 def format_wow_alert(job: JobPosting, lang: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
     title_esc = html.escape(job.title or "")
     comp_esc = html.escape(job.company or "")
@@ -86,6 +143,7 @@ def format_wow_alert(job: JobPosting, lang: Optional[str] = None) -> Tuple[str, 
         location=loc_esc,
         salary_line=salary_line,
         languages_line=langs_line,
+        fit_lines=format_fit_lines(job, lang, WOW_LINE_PREFIX),
         summary=summary_esc,
         reasoning=reasoning_esc,
     )
@@ -139,6 +197,7 @@ def format_digest_chunks(
             title=title_esc,
             company=comp_esc,
             location=loc_esc,
+            fit_lines=format_fit_lines(job, lang, DIGEST_LINE_PREFIX),
             summary=summary_esc,
             url=url_esc,
         )
