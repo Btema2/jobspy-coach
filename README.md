@@ -15,6 +15,7 @@ JobSpy Coach scouts coaching vacancies across major job boards (LinkedIn, Indeed
 - [Installation & Setup](#installation--setup)
 - [Telegram Bot](#telegram-bot)
   - [Languages and work locations](#languages-and-work-locations)
+  - [Rating jobs (👍 / 👎)](#rating-jobs---)
   - [Sharing the bot with someone](#sharing-the-bot-with-someone)
   - [Talking to the bot](#talking-to-the-bot)
   - [Setup interview and CV](#setup-interview-and-cv)
@@ -74,6 +75,7 @@ The daemon operates autonomously around the clock, continuously scraping configu
    - **Daily Morning Digest**: Every day at the configured digest time (`DIGEST_TIME_CET`), qualifying vacancies (score from the profile's digest threshold, default 6.5, up) are batched and delivered in formatted digest messages. A health line closes it: searches (and how many failed), new jobs, jobs dropped before scoring and jobs scored since the last morning message, plus any board problems and downtime.
    - **A morning message every day**: when nothing qualifies, the bot sends a quiet-day report instead of staying silent: searches and board problems, new jobs, jobs dropped before scoring (with the rules that dropped most), jobs scored (hard rejects, not a core role), the 3 closest misses with their score and main drawback, a short AI summary of why most jobs missed (from 5 scored jobs up), and a tip picked by fixed rules (for example `check /exclusions` when the title rules dropped most jobs). If the bot was not running, the report says from when to when. So a missing morning message means the bot is down.
    - **Health alerts**: the bot alerts every member once, in English, when every search failed in 2 runs in a row, no new job came in for 24 h while searching, no AI provider answered in 2 runs in a row (or no LLM key is configured), or one board failed every call for 24 h; and it says `... again` when the problem is gone. After a restart a lasting problem is alerted again.
+   - **Feedback on every job**: each WOW alert and digest item has 👍 / 👎 buttons (with one-tap reasons after a 👎), and a reply to an alert or digest item is read as feedback on that job. Recent ratings become examples in the scoring prompt, and repeated 👎 for one reason lead to a proposed profile change that you confirm or cancel. See [Rating jobs](#rating-jobs---).
    - **Immediate Low-Score Dismissal**: Vacancies scoring below the profile's digest threshold (default 6.5) are immediately marked `dismissed` to keep queues clean.
    - **Stale Expiration**: Stale pending postings older than 7 days are automatically transitioned to `expired_dismissed`.
    - **Defensive Telegram Safety**: Automatic HTML entity escaping, message chunking ($\le 3,800$ chars), and summary/reasoning length guards ($\le 600$ and $\le 800$ chars) ensure messages never exceed Telegram's 4,096 character limit.
@@ -120,6 +122,14 @@ flowchart TD
         MorningCron --> DigestDispatch[Telegram Digest Message]
         DigestQueue --> StaleSweep[>7 Days Stale Expiration]
         StaleSweep --> ExpiredDismiss[notification_status: expired_dismissed]
+    end
+
+    subgraph Feedback["5. Feedback Loop"]
+        WOWAlert --> Rate[👍 / 👎 buttons and replies]
+        DigestDispatch --> Rate
+        Rate --> FB[(job_feedback)]
+        FB -->|Up to 8 + 8 recent examples| Pool
+        FB -->|3 👎 with one reason in 14 days| Proposal[Proposed profile change: Confirm / Cancel]
     end
 ```
 
@@ -224,7 +234,7 @@ The daemon contains a private Telegram bot that reads and changes your stored pr
 - **Setup**: `jobspy-coach init` asks for the token, then pairs. If `TELEGRAM_CHAT_ID` is already set in `.env` (an existing install), that chat is adopted as the paired one, because the local `.env` is the trust anchor; the poller also adopts it on its first start, so an existing install gets the bot without re-running `init`. Otherwise `init` prints a one-time 8-character code. Open your bot in a **private chat** and send `/start <code>`; the bot stores your user id and chat id, writes `TELEGRAM_CHAT_ID` into `.env` (the alerts use the same value) and replies `Paired`.
 - The code is single-use and valid for 15 minutes. After 5 wrong codes pairing is locked until the daemon restarts (a warning is logged) or a paired member sends `/invite`; a new code from `jobspy-coach init` or `jobspy-coach bot invite` only works **after you restart the daemon**. With `TELEGRAM_BOT_POLLING=false` `init` issues no code (nobody would receive `/start`). `init` on an already paired install says `Already paired` and issues no code (to add a second person see [Sharing the bot with someone](#sharing-the-bot-with-someone); use `bot unpair` first to replace the account). The daemon must be running when you send `/start <code>`.
 - **Only paired members are served.** Every update is checked, including button presses: it must come from a paired user id in that member's own private chat. Strangers, groups and forwarded messages are dropped without a reply and logged without their content.
-- **Lost or changed account**: `jobspy-coach bot unpair` forgets the pairing (and every other member) and blanks `TELEGRAM_CHAT_ID` in `.env`; restart the daemon, then run `init` and send the new code. Alerts stop until you pair again.
+- **Lost or changed account**: `jobspy-coach bot unpair` forgets the pairing (and every other member, and all job ratings) and blanks `TELEGRAM_CHAT_ID` in `.env`; restart the daemon, then run `init` and send the new code. Alerts stop until you pair again.
 - Commands are applied immediately through the same validated, versioned operations as `profile import`: each shows a one-line-per-change diff and bumps the profile version; `/undo` and `/restore` bring a previous version back. A command is executed at most once: the update offset is saved before it runs, so a restart cannot replay an `/undo`, and a mutating command older than 15 minutes is ignored (send it again). Free text goes through a language model and a confirmation step (see [Talking to the bot](#talking-to-the-bot)); without an LLM key, unknown text gets a hint to send `/help`.
 - Replies are English only (alert and digest texts follow the profile's `output_language`), are split below Telegram's limit, and escape every term you typed.
 
@@ -237,7 +247,7 @@ The daemon contains a private Telegram bot that reads and changes your stored pr
 | Setup | `/setup` (a short interview with an LLM, a CV can answer several questions at once; step by step with inline buttons when no LLM is configured), `/setup guided` (always step by step: role, synonyms, market, remote preference, confirm) |
 | Confirm | `/ok` (apply the pending proposal), `/cancel` (discard it, and anything in flight) |
 | Safety | `/undo` (repeat to toggle), `/history`, `/restore <n>`, `/requeue [thresholds]` |
-| Insight | `/stats`, `/test <role> [linkedin]` |
+| Insight | `/stats`, `/test <role> [linkedin]`, `/feedback` (your 👍 / 👎 on jobs), `/feedback clear` (remove yours, after a confirmation) |
 | Members | `/invite` (a one-time code for one more person), `/members`, `/remove_member <n>` |
 
 - Country names are resolved from a built-in table; an ambiguous name gets a reply asking which one. `/add_market` also accepts the regions `europe` and `worldwide` (LinkedIn and Google only; they have no country for Indeed or Glassdoor).
@@ -268,12 +278,23 @@ Alerts and digest items of these jobs get one line for the place (`📍 Hybrid �
 
 **Re-scoring**: after `/languages` or `/locations` (or a confirmed proposal that changes either) the bot offers a **Re-score** button, which runs `/requeue thresholds`: the jobs of the last 7 days that are still waiting or dismissed are decided again from their stored facts under the new setting, with no LLM call (`jobspy-coach requeue --thresholds` does the same; never while the daemon runs). Jobs evaluated before this feature, while both preferences were empty, or whose answer reported no work mode have no stored facts: they are still re-bucketed by thresholds and title rules, but their location and languages are not decided again (counted as `no facts`); a job whose answer reported no work mode stays below the WOW threshold while either preference is set. Jobs whose score and bucket stay the same but whose explanation changed are counted as `explanations updated`.
 
+### Rating jobs (👍 / 👎)
+
+Every WOW alert has a 👍 / 👎 row under its open-job button, and every digest message one row per job (`#1 👍` / `#1 👎`, ...). Ratings teach the evaluator what you like; they never change the profile by themselves.
+
+- **Buttons**: a press is saved at once (the toast says `Saved 👍` or `Saved 👎`). After 👎 the buttons of that message offer one-tap reasons: `Wrong role`, `Location`, `Language`, `Seniority`, `Requirements too far`, `Other (reply with why)`; after a reason the row shows your choice (`👎 · Location ✓`). A new press replaces your earlier rating of that job. The buttons keep working after a restart and on every member's copy.
+- **Replies**: reply to an alert or a digest message (Telegram's *Reply*) with what you think, for example `not coding, not for me` or `#2 great, more like this`. On a digest, start with the number of the job (`#2` or `2.`); without one the bot asks `Which one? Reply with the number.` (a long digest comes in several messages: reply to the one that shows the job). The bot answers in one line, for example `Noted: 👎 Wrong role — “not coding”.` With an LLM (and the privacy notice acknowledged) a short model call reads the verdict, the reason and a short note; without one, or when the call fails, obvious words decide (`good`, `great`, `like` / `bad`, `trash`, `no`, `not`), and if the words say neither the bot asks `Was that 👍 or 👎?` with the buttons. A reply to any other bot message works as before.
+- **Scoring**: the evaluator prompt lists up to 8 liked and 8 disliked jobs from the last 60 days (title, company, reason and your note cut to 120 characters, newest first), as examples to judge similar postings by. They never override your dealbreakers or the WOW rule. With no ratings the prompt is unchanged.
+- **Proposals**: when 3 jobs got 👎 with the same reason within 14 days, the bot drafts a small profile change from them (for example a dealbreaker line or an exclusion rule) and shows it as a normal proposal under `Based on your last 3 👎 (Location):`. Nothing is applied until you press **Confirm**. It replaces a waiting proposal you asked for in chat (you are told), but never a waiting `/setup` draft. Each reason is proposed at most once per 7 days; 👍 never proposes anything. It needs an LLM and the acknowledged privacy notice.
+- **`/feedback`** shows your ratings of the last 60 days (👍 count, 👎 per reason), your last 10 rated jobs and, if one is waiting, the proposal drafted from your 👎. `/feedback clear` removes your ratings after a **Clear** / **Cancel** step.
+- Each member rates for themselves: presses are not shown to the others, and a reply is shown like any other message.
+
 ### Sharing the bot with someone
 
 Up to 5 people can pair with one bot, for example a relative who looks for a job and you, to watch and help. They share **one profile and one conversation**: there are no separate profiles or job lists.
 
 - **Adding a person**: any member sends `/invite` (or runs `jobspy-coach bot invite` on the computer that runs the bot). The bot answers with a one-time code, valid for 15 minutes, and a `t.me` start link. The new person opens the link and presses **Start**, or sends `/start <code>` to the bot in a private chat. The daemon must be running. 5 wrong codes lock joining until the daemon restarts or a member sends `/invite` again.
-- **Everyone sees everything**: every reply of the bot, every proposal, the run reports, WOW alerts and the digests go to every member. What one member types, which button they press and the files they send (copied, for example a CV) are shown to the others as `@name wrote: ...`, `@name pressed "Confirm"`, `@name sent this file:`.
+- **Everyone sees everything**: every reply of the bot, every proposal, the run reports, WOW alerts and the digests go to every member. What one member types, which button they press and the files they send (copied, for example a CV) are shown to the others as `@name wrote: ...`, `@name pressed "Confirm"`, `@name sent this file:`. The 👍 / 👎 buttons are the exception: each member's ratings are their own and their presses are not shown.
 - **Everyone can act**: any member can change the profile, answer the setup interview, confirm or cancel a proposal (it is applied once, whoever presses first; the buttons disappear in every chat), `/undo` and so on. The bot makes no difference between members.
 - **One consent for the language model**: when free text is first sent, every member sees the notice, and one `Yes` from any member covers the shared chat; the others see who pressed it. A person who joins later gets the notice as a message.
 - **The owner**: the first paired account owns the conversation, and `TELEGRAM_CHAT_ID` stays its chat. `/members` lists everyone. `/remove_member <n>` removes anyone except the owner, and the removed person is told. To remove the owner, `jobspy-coach bot unpair` removes everybody.
@@ -317,7 +338,7 @@ The buttons under the first message: **Draft now** (draft from what you said so 
 - The bot first shows what it read (`Read <N> pages, <M> characters. First lines: ...`, already masked) with **Send** and **Cancel**. Nothing is sent to a model before you press **Send** and have acknowledged the privacy notice. A caption on the upload is used as an extra answer.
 - The CV text is kept only in memory until the model has read it, and never in the database or the log. The facts the model notes from it are stored like your answers (below). If reading fails, the CV is kept for **Retry** and you can keep answering meanwhile.
 
-**Privacy of free text.** Before the first use the bot explains what happens and asks you to acknowledge it: what you write is sent to NVIDIA NIM and, when that is unavailable, to free models on OpenRouter (whose logging and training policies may differ from NVIDIA's and which you cannot control), together with your stored profile (persona and role definitions, not masked; the model needs it to propose changes, and it is sent with every free-text request). Leave out names, addresses and phone numbers. Obvious e-mail addresses and phone numbers are masked on your machine before sending (`[email]`, `[phone]`; interview answers and CVs also get links and `@handles` masked), but this is best effort and cannot recognise names or street addresses. The notice also covers CVs and the interview; it was extended for them, so a chat that acknowledged the earlier notice is asked once more. Do not forward messages from other people or job ads to the bot: forwarded messages are rejected on purpose, so paste the text or upload a file instead. Your messages are never written to the log. The text of a request is kept only in memory and, while the bot waits for the answer to a question, in the local database for at most 24 hours; it is deleted when you confirm, cancel, replace the proposal or it expires. During the setup interview your answers and the facts noted from your CV are stored, masked, in the local database for at most 24 hours counted from your first stored answer (answering later does not extend it); they are deleted when the draft proposal is shown, or when you cancel, switch to step-by-step questions, start `/setup` again or the 24 hours pass. The CV text itself is never stored (the 24-hour purge runs while the daemon is running; anything left behind while it was stopped is removed on its next start). `jobspy-coach bot unpair` also clears the pending proposal, the chat state and your acknowledgement, so a newly paired account is asked again (restart the daemon afterwards).
+**Privacy of free text.** Before the first use the bot explains what happens and asks you to acknowledge it: what you write is sent to NVIDIA NIM and, when that is unavailable, to free models on OpenRouter (whose logging and training policies may differ from NVIDIA's and which you cannot control), together with your stored profile (persona and role definitions, not masked; the model needs it to propose changes, and it is sent with every free-text request). Leave out names, addresses and phone numbers. Obvious e-mail addresses and phone numbers are masked on your machine before sending (`[email]`, `[phone]`; interview answers and CVs also get links and `@handles` masked), but this is best effort and cannot recognise names or street addresses. The notice also covers CVs and the interview; it was extended for them, so a chat that acknowledged the earlier notice is asked once more. Do not forward messages from other people or job ads to the bot: forwarded messages are rejected on purpose, so paste the text or upload a file instead. Your messages are never written to the log. The text of a request is kept only in memory and, while the bot waits for the answer to a question, in the local database for at most 24 hours; it is deleted when you confirm, cancel, replace the proposal or it expires. During the setup interview your answers and the facts noted from your CV are stored, masked, in the local database for at most 24 hours counted from your first stored answer (answering later does not extend it); they are deleted when the draft proposal is shown, or when you cancel, switch to step-by-step questions, start `/setup` again or the 24 hours pass. The CV text itself is never stored (the 24-hour purge runs while the daemon is running; anything left behind while it was stopped is removed on its next start). **Ratings**: a reply to a job alert or digest is masked the same way and kept as a short note (at most 300 characters) with your rating in the local database for 60 days; with the acknowledged notice it is sent to the model to read it and, with the job's title and company, included in the prompt that scores later postings (without the acknowledgement, ratings reach the prompt without notes). Which message showed which job is kept for 30 days. The notice was extended for this, so a chat that acknowledged the earlier notice is asked once more. `/feedback clear` and `/remove_member` remove a member's ratings. `jobspy-coach bot unpair` also clears the pending proposal, the chat state, your acknowledgement and all ratings, so a newly paired account is asked again (restart the daemon afterwards).
 
 ### One consumer per bot token
 
@@ -456,7 +477,7 @@ Every command first imports a legacy `queries.json` / `.candidate_profile.md` if
 ```bash
 jobspy-coach init                       # interactive: credentials (hidden), Telegram pairing, paused starter profile, optional daemon start
 jobspy-coach init --skip-credentials --no-start --language en   # no credential prompts, do not start the daemon
-jobspy-coach bot unpair                 # forget the paired Telegram account and every member, blank TELEGRAM_CHAT_ID (restart the daemon after)
+jobspy-coach bot unpair                 # forget the paired Telegram account, every member and all job ratings, blank TELEGRAM_CHAT_ID (restart the daemon after)
 jobspy-coach bot invite                 # a one-time code that adds one more person (they share the profile and the chat)
 jobspy-coach bot members                # list the people who share the bot
 jobspy-coach profile preview            # compiled queries, calls per cycle, estimated duration, warnings
@@ -506,6 +527,9 @@ jobspy-coach cleanup-empty
 4. Restart the daemon.
 
 Until `rehash` has run, re-scraped postings can hash differently from the stored rows, so they may be re-evaluated and re-alerted.
+
+#### Upgrading to job feedback
+The database is upgraded on the next start (migration 9, no manual step). Alerts and digests sent from then on carry the 👍 / 👎 buttons; older messages have none, and a reply to one is handled as before. The privacy notice was extended for feedback notes, so the bot asks once more before the next free-text request; until then replies to alerts are read from their words only and the scoring prompt gets ratings without notes.
 
 #### Upgrading to languages and work locations
 The database and the stored profile are upgraded on the next start (no manual step); with both preferences empty nothing changes. To use them, set `/languages` and `/locations` (or describe them in a message), then press **Re-score**. Location and language are decided only for jobs evaluated after a preference is set: older jobs have no stored facts, so a re-score re-buckets them by thresholds and title rules only (`no facts`). The first re-score after the upgrade also stores the reject cause of older rejected jobs (`explanations updated`), so `/rejected` can group them.
@@ -626,7 +650,7 @@ sudo journalctl -u jobspy-coach.service -n 100 --no-pager
 
 ## Testing
 
-The project is covered by **2,427 unit and end-to-end integration tests** (no network access needed). One additional `live` smoke test makes two real provider calls and is skipped by default.
+The project is covered by **3,299 unit and end-to-end integration tests** (no network access needed). One additional `live` smoke test makes two real provider calls and is skipped by default.
 
 ### Run All Tests
 
@@ -677,6 +701,7 @@ COVERAGE_FILE=/tmp/.coverage pytest -o cache_dir=/tmp/.pytest_cache --cov=src --
 - `tests/test_llm_e2e.py`: a free-text change end to end (fake Telegram and fake LLM: consent, masking, NIM timeout then OpenRouter, confirmation, a replayed button, a clarification round, and an injection attempt), plus the setup interview (consent first, answers typed during a model call, draft in both modes, `/cancel` during a call) and a full CV run.
 - `tests/test_interview.py`, `tests/test_cv.py`: the interview engine (slots, answer rules, confirm steps for noted topics, follow-ups and their room, the question cap, turn / extract / draft prompts) and CV reading (the PDF child process with hostile files: hang, decompression bomb, encrypted, scanned, too many pages; masking and the preview).
 - `tests/test_daemon_report.py`: the run report after `/run_now` and `/digest` with a real `DaemonService` and fake scraper and notifier.
+- `tests/test_feedback_*.py`: job feedback (migration 9 and the store, the buttons and the recording of sent copies, the feedback examples in the scoring prompt and their retention, and the bot end to end: presses, replies, proposals, `/feedback`).
 - `tests/test_health_*.py`, `tests/test_daemon_health.py`: the run log, problem detection and alerts, downtime gaps, the quiet-day report and health line (English and Ukrainian), the tip rules and the AI summary (scripted fake LLM).
 
 ---

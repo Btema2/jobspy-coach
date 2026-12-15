@@ -486,12 +486,12 @@ class DigestNotifier(TelegramNotifier):
         self.results = list(results or [])
         self.sent: List[str] = []
 
-    def send_message(self, html_text, reply_markup=None):
+    def deliver(self, html_text, reply_markup=None, on_copy=None):  # under send_message and the digest chunks
         self.sent.append(html_text)
         result = self.results.pop(0) if self.results else True
         if isinstance(result, BaseException):
             raise result
-        return result
+        return [("1", None)] if result else []
 
 
 def _digest_daemon(tmp_path, monkeypatch, results=None, **settings):

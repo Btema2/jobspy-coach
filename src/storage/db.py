@@ -775,6 +775,13 @@ class Database:
                     "UPDATE OR IGNORE job_hits SET job_id = ? WHERE job_id = ?",
                     (merged_into[job_id], job_id),
                 )
+                # Feedback and the messages that showed the duplicate follow it the same way (a member who
+                # rated both keeps the keeper's verdict; the clashing row goes with the cascade).
+                for table in ("job_feedback", "sent_messages"):
+                    conn.execute(
+                        f"UPDATE OR IGNORE {table} SET job_id = ? WHERE job_id = ?",
+                        (merged_into[job_id], job_id),
+                    )
                 conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             # Two phases so a new hash can never collide with a not-yet-rewritten old hash (UNIQUE).
             for job_id in changes:

@@ -167,8 +167,8 @@ def test_telegram_notifier_rate_limit_and_error_handling(monkeypatch):
     mock_sleep = MagicMock()
     monkeypatch.setattr("time.sleep", mock_sleep)
     notifier = TelegramNotifier(token="fake-token", chat_id="12345")
-    send_message_mock = MagicMock(return_value=True)
-    monkeypatch.setattr(notifier, "send_message", send_message_mock)
+    deliver_mock = MagicMock(return_value=[("12345", None)])
+    monkeypatch.setattr(notifier, "deliver", deliver_mock)
 
     jobs = [
         JobPosting(
@@ -462,13 +462,13 @@ def test_format_digest_chunks_without_update_notice():
 
 
 def test_send_daily_digest_forwards_update_notice(monkeypatch):
-    mock_chunks = ["chunk1", "chunk2"]
+    mock_chunks = [("chunk1", []), ("chunk2", [])]
     mock_format = MagicMock(return_value=mock_chunks)
-    monkeypatch.setattr("src.notifier.telegram_notifier.format_digest_chunks", mock_format)
+    monkeypatch.setattr("src.notifier.telegram_notifier.format_digest_messages", mock_format)
 
-    mock_send = MagicMock(return_value=True)
+    mock_send = MagicMock(return_value=[("12345", None)])
     notifier = TelegramNotifier(token="fake-token", chat_id="12345")
-    monkeypatch.setattr(notifier, "send_message", mock_send)
+    monkeypatch.setattr(notifier, "deliver", mock_send)
     monkeypatch.setattr("time.sleep", MagicMock())
 
     job = JobPosting(
@@ -611,7 +611,7 @@ def test_english_alert_strings():
 def test_notifier_forwards_lang_to_wow_alert_and_digest(monkeypatch):
     notifier = TelegramNotifier(token="fake-token", chat_id="12345")
     sent = []
-    monkeypatch.setattr(notifier, "send_message", lambda text, reply_markup=None: sent.append(text) or True)
+    monkeypatch.setattr(notifier, "deliver", lambda text, reply_markup=None, on_copy=None: sent.append(text) or [("12345", None)])
     monkeypatch.setattr("time.sleep", MagicMock())
     job = _legacy_jobs(1)[0]
 
@@ -642,7 +642,7 @@ def test_send_daily_digest_records_the_planned_message_count(monkeypatch):
         for i in range(10)
     ]
     results = iter([True, False, False, False, False, False])
-    monkeypatch.setattr(notifier, "send_message", lambda text, reply_markup=None: next(results))
+    monkeypatch.setattr(notifier, "deliver", lambda text, reply_markup=None, on_copy=None: [("1", None)] if next(results) else [])
     sent = notifier.send_daily_digest(jobs, "15.10.2026")
     planned = len(format_digest_chunks(jobs, date_str="15.10.2026"))
     assert planned >= 2

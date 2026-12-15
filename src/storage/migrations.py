@@ -253,6 +253,45 @@ def _migration_8_structured_fit(conn: sqlite3.Connection) -> None:
         ensure_column(conn, "jobs", column, "TEXT")
 
 
+def _migration_9_job_feedback(conn: sqlite3.Connection) -> None:
+    # Per-job feedback (👍 / 👎 on alerts and digests). ``sent_messages`` maps a delivered Telegram message (one
+    # row per digest item) to its job, so a reply to it is read as feedback (kept 30 days); ``job_feedback``
+    # holds one verdict per job and member (kept 60 days; ``note`` is masked text); ``feedback_asks`` remembers
+    # when a reason last led to a proposal (at most once per 7 days). Times are epoch seconds (REAL), like the
+    # conversation tables. No CHECK constraints: add-only migrations must stay extensible.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sent_messages (
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            item_no INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            sent_at REAL NOT NULL,
+            PRIMARY KEY (chat_id, message_id, item_no))
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sent_messages_sent ON sent_messages(sent_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sent_messages_job ON sent_messages(job_id)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS job_feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL,
+            verdict TEXT NOT NULL,
+            reason_code TEXT,
+            note TEXT,
+            created_at REAL NOT NULL,
+            UNIQUE (job_id, user_id))
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_job_feedback_created ON job_feedback(created_at)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS feedback_asks (reason_code TEXT PRIMARY KEY, asked_at REAL NOT NULL)"
+    )
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "foundations", _migration_1_foundations),
     (2, "profile_core", _migration_2_profile_core),
@@ -262,6 +301,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (6, "bot_members", _migration_6_bot_members),
     (7, "health_log", _migration_7_health_log),
     (8, "structured_fit", _migration_8_structured_fit),
+    (9, "job_feedback", _migration_9_job_feedback),
 ]
 
 

@@ -7,7 +7,7 @@ reliably, which is why the notice asks the user to leave them out.
 import re
 from typing import Tuple
 
-CONSENT_VERSION = 2
+CONSENT_VERSION = 3  # v2: CVs and stored interview facts; v3: feedback replies on jobs
 
 CONSENT_NOTICE = (
     "Before I use a language model for free text: what you write is sent to NVIDIA NIM and, when that "
@@ -19,7 +19,9 @@ CONSENT_NOTICE = (
     "with http or www, links with a path, links to well-known profile sites and @handles are masked and the "
     "contact header is dropped before anything is sent; the CV text itself is never stored. "
     "The facts I note from your answers and your CV are masked and stored locally in the bot's database for up to "
-    "24 hours. Names and addresses cannot be recognised reliably, so please leave them out. "
+    "24 hours. A reply to a job alert or digest is read as feedback on that job: it is masked, stored locally for "
+    "up to 60 days and, with the job's title and company, included in the prompt that scores later postings. "
+    "Names and addresses cannot be recognised reliably, so please leave them out. "
     "Choose below to continue; the commands (/help) work without any language model."
 )
 

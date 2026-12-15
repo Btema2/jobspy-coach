@@ -108,20 +108,28 @@ def message_update(
     chat_type: str = "private",
     date: Optional[int] = None,
     username: Optional[str] = None,
+    reply_to: Optional[int] = None,
 ) -> dict:
+    """A text message; ``reply_to`` makes it a reply to that message id (of the bot, in the same chat)."""
     sender: Dict[str, Any] = {"id": user_id, "is_bot": False, "first_name": "<NAME>"}
     if username is not None:
         sender["username"] = username
-    return {
-        "update_id": update_id,
-        "message": {
-            "message_id": update_id,
-            "date": int(time.time()) if date is None else date,
-            "from": sender,
-            "chat": {"id": chat_id, "type": chat_type},
-            "text": text,
-        },
+    message: Dict[str, Any] = {
+        "message_id": update_id,
+        "date": int(time.time()) if date is None else date,
+        "from": sender,
+        "chat": {"id": chat_id, "type": chat_type},
+        "text": text,
     }
+    if reply_to is not None:
+        message["reply_to_message"] = {
+            "message_id": reply_to,
+            "date": int(time.time()),
+            "from": {"id": 1, "is_bot": True, "first_name": "<BOT>"},
+            "chat": {"id": chat_id, "type": chat_type},
+            "text": "<EARLIER BOT MESSAGE>",
+        }
+    return {"update_id": update_id, "message": message}
 
 
 def callback_update(

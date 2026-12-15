@@ -334,7 +334,7 @@ def test_migration_8_structured_fit_on_an_existing_database(tmp_path: Path, monk
 
     Database(db_file).init_db()
 
-    assert LATEST == 8
+    assert LATEST >= 8
     assert _scalar(db_file, "SELECT name FROM schema_version WHERE version = 8") == "structured_fit"
     assert _PROFILE_NEW <= _cols(db_file, "profile")
     assert _JOBS_FIT <= _cols(db_file, "jobs")

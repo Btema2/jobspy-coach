@@ -6,10 +6,10 @@ boards expansion), compiled rules, the evaluator system prompt and a cost estima
 only what decides *which* (query, board) calls exist lives here.
 """
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from src.evaluator.prompts import DEFAULT_CANDIDATE_PERSONA
-from src.evaluator.rubric import RubricInputs, render_rubric
+from src.evaluator.rubric import FeedbackExample, RubricInputs, render_rubric
 from src.evaluator.scoring import ScoringPolicy
 from src.filters.rules import RULE_KINDS, RULE_MODES, CompiledRule, compile_rule
 from src.filters.seniority import seniority_rules
@@ -173,8 +173,13 @@ def _expand(
 
 
 def compile_profile(
-    snapshot: ProfileSnapshot, *, scrape_interval_hours: Optional[float] = None
+    snapshot: ProfileSnapshot,
+    *,
+    scrape_interval_hours: Optional[float] = None,
+    feedback: Sequence[FeedbackExample] = (),
 ) -> CompiledProfile:
+    """Pure: ``snapshot`` -> queries, rules and scoring policy. ``feedback`` (the user's recent 👍 / 👎, read by the
+    daemon) adds the FEEDBACK EXAMPLES section to the evaluator prompt; without it the prompt is unchanged."""
     warnings: List[str] = []
     queries: List[SearchQuery] = []
     for p in snapshot.pinned_queries:
@@ -239,6 +244,7 @@ def compile_profile(
             remote_only=any(m.enabled and m.remote_only for m in snapshot.markets),
             code_decides_location=f.work_locations.is_set,
             code_decides_languages=bool(f.candidate_languages),
+            feedback_examples=tuple(feedback),
         )
     )
     bonus_enabled = bool(f.bonus_criteria.strip())
