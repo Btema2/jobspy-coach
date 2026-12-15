@@ -75,6 +75,7 @@ The daemon operates autonomously around the clock, continuously scraping configu
    - **Daily Morning Digest**: Every day at the configured digest time (`DIGEST_TIME_CET`), qualifying vacancies (score from the profile's digest threshold, default 6.5, up) are batched and delivered in formatted digest messages. A health line closes it: searches (and how many failed), new jobs, jobs dropped before scoring and jobs scored since the last morning message, plus any board problems and downtime.
    - **A morning message every day**: when nothing qualifies, the bot sends a quiet-day report instead of staying silent: searches and board problems, new jobs, jobs dropped before scoring (with the rules that dropped most), jobs scored (hard rejects, not a core role), the 3 closest misses with their score and main drawback, a short AI summary of why most jobs missed (from 5 scored jobs up), and a tip picked by fixed rules (for example `check /exclusions` when the title rules dropped most jobs). If the bot was not running, the report says from when to when. So a missing morning message means the bot is down.
    - **Health alerts**: the bot alerts every member once, in English, when every search failed in 2 runs in a row, no new job came in for 24 h while searching, no AI provider answered in 2 runs in a row (or no LLM key is configured), or one board failed every call for 24 h; and it says `... again` when the problem is gone. After a restart a lasting problem is alerted again.
+   - **Feedback on every job**: each WOW alert and digest item has 👍 / 👎 buttons (with one-tap reasons after a 👎), and a reply to an alert or digest item is read as feedback on that job. Recent ratings become examples in the scoring prompt, and repeated 👎 for one reason lead to a proposed profile change that you confirm or cancel. See [Rating jobs](#rating-jobs---).
    - **Immediate Low-Score Dismissal**: Vacancies scoring below the profile's digest threshold (default 6.5) are immediately marked `dismissed` to keep queues clean.
    - **Stale Expiration**: Stale pending postings older than 7 days are automatically transitioned to `expired_dismissed`.
    - **Defensive Telegram Safety**: Automatic HTML entity escaping, message chunking ($\le 3,800$ chars), and summary/reasoning length guards ($\le 600$ and $\le 800$ chars) ensure messages never exceed Telegram's 4,096 character limit.
@@ -121,6 +122,14 @@ flowchart TD
         MorningCron --> DigestDispatch[Telegram Digest Message]
         DigestQueue --> StaleSweep[>7 Days Stale Expiration]
         StaleSweep --> ExpiredDismiss[notification_status: expired_dismissed]
+    end
+
+    subgraph Feedback["5. Feedback Loop"]
+        WOWAlert --> Rate[👍 / 👎 buttons and replies]
+        DigestDispatch --> Rate
+        Rate --> FB[(job_feedback)]
+        FB -->|Up to 8 + 8 recent examples| Pool
+        FB -->|3 👎 with one reason in 14 days| Proposal[Proposed profile change: Confirm / Cancel]
     end
 ```
 
@@ -225,7 +234,7 @@ The daemon contains a private Telegram bot that reads and changes your stored pr
 - **Setup**: `jobspy-coach init` asks for the token, then pairs. If `TELEGRAM_CHAT_ID` is already set in `.env` (an existing install), that chat is adopted as the paired one, because the local `.env` is the trust anchor; the poller also adopts it on its first start, so an existing install gets the bot without re-running `init`. Otherwise `init` prints a one-time 8-character code. Open your bot in a **private chat** and send `/start <code>`; the bot stores your user id and chat id, writes `TELEGRAM_CHAT_ID` into `.env` (the alerts use the same value) and replies `Paired`.
 - The code is single-use and valid for 15 minutes. After 5 wrong codes pairing is locked until the daemon restarts (a warning is logged) or a paired member sends `/invite`; a new code from `jobspy-coach init` or `jobspy-coach bot invite` only works **after you restart the daemon**. With `TELEGRAM_BOT_POLLING=false` `init` issues no code (nobody would receive `/start`). `init` on an already paired install says `Already paired` and issues no code (to add a second person see [Sharing the bot with someone](#sharing-the-bot-with-someone); use `bot unpair` first to replace the account). The daemon must be running when you send `/start <code>`.
 - **Only paired members are served.** Every update is checked, including button presses: it must come from a paired user id in that member's own private chat. Strangers, groups and forwarded messages are dropped without a reply and logged without their content.
-- **Lost or changed account**: `jobspy-coach bot unpair` forgets the pairing (and every other member) and blanks `TELEGRAM_CHAT_ID` in `.env`; restart the daemon, then run `init` and send the new code. Alerts stop until you pair again.
+- **Lost or changed account**: `jobspy-coach bot unpair` forgets the pairing (and every other member, and all job ratings) and blanks `TELEGRAM_CHAT_ID` in `.env`; restart the daemon, then run `init` and send the new code. Alerts stop until you pair again.
 - Commands are applied immediately through the same validated, versioned operations as `profile import`: each shows a one-line-per-change diff and bumps the profile version; `/undo` and `/restore` bring a previous version back. A command is executed at most once: the update offset is saved before it runs, so a restart cannot replay an `/undo`, and a mutating command older than 15 minutes is ignored (send it again). Free text goes through a language model and a confirmation step (see [Talking to the bot](#talking-to-the-bot)); without an LLM key, unknown text gets a hint to send `/help`.
 - Replies are English only (alert and digest texts follow the profile's `output_language`), are split below Telegram's limit, and escape every term you typed.
 
@@ -468,7 +477,7 @@ Every command first imports a legacy `queries.json` / `.candidate_profile.md` if
 ```bash
 jobspy-coach init                       # interactive: credentials (hidden), Telegram pairing, paused starter profile, optional daemon start
 jobspy-coach init --skip-credentials --no-start --language en   # no credential prompts, do not start the daemon
-jobspy-coach bot unpair                 # forget the paired Telegram account and every member, blank TELEGRAM_CHAT_ID (restart the daemon after)
+jobspy-coach bot unpair                 # forget the paired Telegram account, every member and all job ratings, blank TELEGRAM_CHAT_ID (restart the daemon after)
 jobspy-coach bot invite                 # a one-time code that adds one more person (they share the profile and the chat)
 jobspy-coach bot members                # list the people who share the bot
 jobspy-coach profile preview            # compiled queries, calls per cycle, estimated duration, warnings
@@ -518,6 +527,9 @@ jobspy-coach cleanup-empty
 4. Restart the daemon.
 
 Until `rehash` has run, re-scraped postings can hash differently from the stored rows, so they may be re-evaluated and re-alerted.
+
+#### Upgrading to job feedback
+The database is upgraded on the next start (migration 9, no manual step). Alerts and digests sent from then on carry the 👍 / 👎 buttons; older messages have none, and a reply to one is handled as before. The privacy notice was extended for feedback notes, so the bot asks once more before the next free-text request; until then replies to alerts are read from their words only and the scoring prompt gets ratings without notes.
 
 #### Upgrading to languages and work locations
 The database and the stored profile are upgraded on the next start (no manual step); with both preferences empty nothing changes. To use them, set `/languages` and `/locations` (or describe them in a message), then press **Re-score**. Location and language are decided only for jobs evaluated after a preference is set: older jobs have no stored facts, so a re-score re-buckets them by thresholds and title rules only (`no facts`). The first re-score after the upgrade also stores the reject cause of older rejected jobs (`explanations updated`), so `/rejected` can group them.
@@ -638,7 +650,7 @@ sudo journalctl -u jobspy-coach.service -n 100 --no-pager
 
 ## Testing
 
-The project is covered by **2,427 unit and end-to-end integration tests** (no network access needed). One additional `live` smoke test makes two real provider calls and is skipped by default.
+The project is covered by **3,299 unit and end-to-end integration tests** (no network access needed). One additional `live` smoke test makes two real provider calls and is skipped by default.
 
 ### Run All Tests
 
@@ -689,6 +701,7 @@ COVERAGE_FILE=/tmp/.coverage pytest -o cache_dir=/tmp/.pytest_cache --cov=src --
 - `tests/test_llm_e2e.py`: a free-text change end to end (fake Telegram and fake LLM: consent, masking, NIM timeout then OpenRouter, confirmation, a replayed button, a clarification round, and an injection attempt), plus the setup interview (consent first, answers typed during a model call, draft in both modes, `/cancel` during a call) and a full CV run.
 - `tests/test_interview.py`, `tests/test_cv.py`: the interview engine (slots, answer rules, confirm steps for noted topics, follow-ups and their room, the question cap, turn / extract / draft prompts) and CV reading (the PDF child process with hostile files: hang, decompression bomb, encrypted, scanned, too many pages; masking and the preview).
 - `tests/test_daemon_report.py`: the run report after `/run_now` and `/digest` with a real `DaemonService` and fake scraper and notifier.
+- `tests/test_feedback_*.py`: job feedback (migration 9 and the store, the buttons and the recording of sent copies, the feedback examples in the scoring prompt and their retention, and the bot end to end: presses, replies, proposals, `/feedback`).
 - `tests/test_health_*.py`, `tests/test_daemon_health.py`: the run log, problem detection and alerts, downtime gaps, the quiet-day report and health line (English and Ukrainian), the tip rules and the AI summary (scripted fake LLM).
 
 ---
