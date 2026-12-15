@@ -35,7 +35,7 @@ class PendingChange:
     chat_id: int
     change_id: str
     base_version: int
-    mode: str  # "chat", "onboarding" or "update"
+    mode: str  # "chat", "onboarding", "update" or "feedback" (drafted from repeated 👎)
     operations: str  # JSON of the validated operation list
     message_id: Optional[int]  # the proposal's last message (the one carrying the buttons)
     created_at: float

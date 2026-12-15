@@ -65,6 +65,7 @@ from src.profile.requeue import rebucket_evaluated, requeue_prefiltered
 from src.profile.snapshot import Market, ProfileSnapshot, Role, RoleTerm, Rule, WorkLocations
 from src.profile.store import ProfileStore
 from src.storage.db import STALE_PENDING_DAYS, Database, DroppedJob
+from src.storage.feedback import FeedbackStore
 from src.storage.models import JobPosting
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,7 @@ COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("requeue", "Re-check dropped vacancies: /requeue [thresholds]"),
     ("stats", "Show 7-day search statistics per role"),
     ("test", "Try a role search: /test role"),
+    ("feedback", "Your 👍 / 👎 on jobs: /feedback [clear]"),
     ("invite", "Add a person: get a one-time invite code"),
     ("members", "List the people who share this bot"),
     ("remove_member", "Remove a person: /remove_member number"),
@@ -145,7 +147,7 @@ MUTATING_COMMANDS = frozenset({
     "/add_role", "/remove_role", "/add_market", "/exclude", "/threshold", "/pause", "/resume", "/run_now",
     "/undo", "/restore", "/requeue", "/setup", "/test", "/ok", "/cancel", "/digest",
     "/invite", "/remove_member", "/languages", "/locations",
-})
+})  # and "/feedback clear" (``is_mutating``)
 
 _KIND_ORDER = ("block", "soft", "seniority", "rescue")  # RULE_KINDS is a set: keep the listing stable
 _NO_PROFILE = "No profile yet. Send /setup or run jobspy-coach init."
@@ -277,6 +279,7 @@ class CommandRouter:
         self._handlers: Dict[str, _Handler] = {}
         self._callbacks: List[Tuple[str, _Handler]] = []
         self._text_handler: Optional[Callable[[Update], Optional[List[OutgoingMessage]]]] = None
+        self.feedback: Any = None  # the FeedbackService (replies to alerts, the 👍 / 👎 buttons, /feedback)
         self._bot_username: Optional[str] = None
         for name, handler in (
             ("help", self._help), ("start", self._help), ("profile", self._profile), ("roles", self._roles),
@@ -315,6 +318,13 @@ class CommandRouter:
         self.register_callback("iv:", self.conversation.on_callback)
         self.register_callback("cv:", self.conversation.on_callback)
         self.set_text_handler(self.conversation.on_text)
+        from src.bot.feedback import CLEAR_PREFIX, FeedbackService
+        from src.notifier.templates import FEEDBACK_PREFIX, REASON_PREFIX
+
+        self.feedback = FeedbackService(self._ctx, self.client, self.conversation, clock=self._ctx.clock)
+        for prefix in (FEEDBACK_PREFIX, REASON_PREFIX, CLEAR_PREFIX):
+            self.register_callback(prefix, self.feedback.on_callback)
+        self.register("feedback", self.feedback.command)
         self.register("stats", lambda update: stats_command(self._db, self._store, self._ctx.settings, update.args))
         self.register("test", ProbeRunner(self._ctx, self.client, clock=self._ctx.clock).request)
 
@@ -336,7 +346,17 @@ class CommandRouter:
         # otherwise: every button carries the wizard nonce, the wizard expires after 30 idle minutes and an
         # apply is bound to the profile version it started from (and clears the wizard first, so a replayed
         # button finds nothing). A callback's date is that of the button message, so the check would misfire.
+        if update.kind == "message" and update.command == "/feedback":
+            return update.args.strip().lower() == "clear"  # /feedback alone only reads
         return update.kind == "message" and update.command in MUTATING_COMMANDS
+
+    def answers_callback(self, update: Update) -> bool:
+        """Buttons whose handler answers the press itself (the poller then does not answer it first)."""
+        return self.feedback is not None and self.feedback.answers_callback(update)
+
+    def personal_callback(self, update: Update) -> bool:
+        """Presses that concern the presser only (a 👍 / 👎 rating): not shown to the other members."""
+        return self.feedback is not None and self.feedback.personal_callback(update)
 
     def handle(self, update: Update) -> List[OutgoingMessage]:
         try:
@@ -373,6 +393,10 @@ class CommandRouter:
             return _reply("This button is no longer active.")
         if update.kind != "message":
             return []
+        if self.feedback is not None:  # a reply to an alert or digest message is feedback on that job
+            result = self.feedback.on_message(update)  # (a command or a file ends a "Which one?" question)
+            if result is not None:
+                return result
         if update.command is not None:
             if len(update.args) > MAX_ARGS_CHARS:
                 return _reply("That is too long.")
@@ -812,6 +836,12 @@ class CommandRouter:
         if not state.remove_member(member.user_id):
             return _reply(f"There is no member {number}. See /members.")
         logger.info("member removed (now %d members)", len(members) - 1)
+        try:  # their ratings and notes go with them, and their copies of alerts are no longer looked up
+            feedback = FeedbackStore(self._db)
+            feedback.clear_user(member.user_id)
+            feedback.delete_chat(member.chat_id)
+        except Exception as exc:
+            logger.warning("removing a member's feedback failed: %s", type(exc).__name__)
         if self._ctx.on_member_change is not None:
             try:
                 self._ctx.on_member_change()

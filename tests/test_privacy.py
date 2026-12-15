@@ -209,8 +209,13 @@ def test_empty_and_plain_text_unchanged():
     assert mask_personal_data("I want <ROLE> work in <MARKET>.") == ("I want <ROLE> work in <MARKET>.", 0)
 
 
-def test_consent_version_is_2():
-    assert CONSENT_VERSION == 2
+def test_consent_version_is_3():
+    assert CONSENT_VERSION == 3  # v3 discloses feedback replies (stored 60 days, used in the scoring prompt)
+
+
+def test_consent_notice_discloses_feedback():
+    assert "feedback" in CONSENT_NOTICE and "60 days" in CONSENT_NOTICE
+    assert "title and company" in CONSENT_NOTICE and "scores later postings" in CONSENT_NOTICE
 
 
 def test_consent_notice_names_providers():

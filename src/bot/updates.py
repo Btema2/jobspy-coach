@@ -43,6 +43,12 @@ class Update:
     # Shown to the other members (never logged): ``@username``, else the first and last name; may be empty.
     sender_name: str = ""
     button_label: str = ""  # the label of the pressed inline button, when the callback's message carries it
+    # The message a text message replies to (``reply_to_message.message_id``); None when it is no reply.
+    reply_to_message_id: Optional[int] = None
+    # The chat and message as Telegram sent them. The poller rewrites a member's ``chat_id`` (and a callback's
+    # ``message_id``) to the shared conversation; these keep the member's own ids (None: built without them).
+    source_chat_id: Optional[int] = None
+    source_message_id: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +142,7 @@ def _parse(raw: Any) -> Update:
         text = _text(message.get("caption")) if document is not None else _text(message.get("text"))
         forwarded = any(key in message for key in _FORWARD_KEYS)
         command, args = (None, "") if forwarded or document is not None else _split_command(text)
+        reply_to = message.get("reply_to_message")
         return Update(
             update_id=update_id,
             kind="message",
@@ -150,6 +157,9 @@ def _parse(raw: Any) -> Update:
             forwarded=forwarded,
             document=document,
             sender_name=_sender_name(message.get("from")),
+            reply_to_message_id=_int(reply_to.get("message_id")) if isinstance(reply_to, dict) else None,
+            source_chat_id=_int(chat.get("id")),
+            source_message_id=_int(message.get("message_id")),
         )
 
     callback = raw.get("callback_query")
@@ -167,6 +177,8 @@ def _parse(raw: Any) -> Update:
             message_id=_int(button_message.get("message_id")),
             sender_name=_sender_name(callback.get("from")),
             button_label=_button_label(button_message.get("reply_markup"), _text(callback.get("data"))),
+            source_chat_id=_int(chat.get("id")),
+            source_message_id=_int(button_message.get("message_id")),
         )
 
     return Update(update_id=update_id, kind="other")

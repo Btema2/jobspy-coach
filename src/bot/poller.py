@@ -195,16 +195,27 @@ class BotPoller:
             if member.user_id != update.user_id:
                 self._send(member.chat_id, notice, direct=True)
 
+    def _answer(self, update: Update) -> None:
+        try:  # a stale button ("query is too old") must not drop the press
+            self._client.answer_callback_query(update.callback_id)
+        except Exception as exc:
+            logger.debug("answerCallbackQuery failed: %s", type(exc).__name__)
+
     def _handle_accepted(self, update: Update) -> None:
-        if update.kind == "callback" and update.callback_id:
-            try:  # a stale button ("query is too old") must not drop the press
-                self._client.answer_callback_query(update.callback_id)
-            except Exception as exc:
-                logger.debug("answerCallbackQuery failed: %s", type(exc).__name__)
+        is_press = update.kind == "callback" and bool(update.callback_id)
+        answers = getattr(self._router, "answers_callback", None)
+        # Feedback buttons answer with a toast of what was saved, so their handler answers the press itself.
+        self_answer = is_press and answers is not None and bool(answers(update))
+        if is_press and not self_answer:
+            self._answer(update)
+        personal = getattr(self._router, "personal_callback", None)
+        quiet = is_press and personal is not None and bool(personal(update))
         try:
-            update = self._share(update)
+            update = self._share(update, echo=not quiet)
         except Exception as exc:  # unknown members: never run it under a member's own chat (a second conversation)
             logger.error("reading the members failed on update %d: %s", update.update_id, type(exc).__name__)
+            if self_answer:
+                self._answer(update)
             self._send(update.chat_id, [OutgoingMessage(ERROR_REPLY)], direct=True)
             return
         try:
@@ -223,15 +234,18 @@ class BotPoller:
                 messages = self._router.handle(update)
         except Exception as exc:  # never include the message: it can hold user text
             logger.error("handler failed on update %d: %s", update.update_id, type(exc).__name__)
+            if self_answer:  # the handler may not have reached its own answer
+                self._answer(update)
             messages = [OutgoingMessage(ERROR_REPLY)]
         self._send(update.chat_id, messages)
 
     # --- several members ------------------------------------------------------------------------
 
-    def _share(self, update: Update) -> Update:
+    def _share(self, update: Update, echo: bool = True) -> Update:
         """Store a changed member name, show the update to the other members, then key it to the owner's chat.
 
-        Only reading the members may raise; the name and the echo are courtesies whose failures are logged."""
+        Only reading the members may raise; the name and the echo are courtesies whose failures are logged.
+        ``echo=False``: a press that concerns the presser only (a 👍 / 👎 rating) is not shown to the others."""
         members = self._state.list_members()
         sender = next((m for m in members if m.user_id == update.user_id), None)
         if sender is None:
@@ -245,7 +259,8 @@ class BotPoller:
         if not others:
             return update
         try:
-            self._echo(update, others)
+            if echo:
+                self._echo(update, others)
         except Exception as exc:
             logger.warning("showing update %d to the other members failed: %s", update.update_id, type(exc).__name__)
         owner = members[0]

@@ -35,6 +35,7 @@ from src.profile.store import ProfileStore
 from src.scheduler.daemon import DaemonService
 from src.scraper.version_checker import check_jobspy_update
 from src.storage.db import Database
+from src.storage.feedback import FeedbackStore
 from src.storage.migrations import MIGRATIONS
 
 _SUBCOMMAND_ARGS = "jobspy_coach.subcommand_args"
@@ -192,6 +193,7 @@ def bot_unpair() -> None:
     db.init_db()
     BotStateStore(db).clear_pairing()
     ConversationStore(db).clear_all()  # the next account must not see (or inherit) proposals and consent
+    FeedbackStore(db).clear_all()  # nor the previous account's feedback notes and message ids
     env_path = Path(".env")
     if env_path.exists():
         try:

@@ -169,6 +169,7 @@ STATE_CONFIRM = "awaiting_confirm"
 STATE_INTERVIEW = "awaiting_interview"
 _INTERVIEW_ACTIONS = ("draft", "cancel", "retry", "guided")
 _INTERVIEW_PROPOSAL_MODES = ("onboarding", "update")
+_LLM_LABEL_MODES = ("onboarding", "update", "feedback")  # applied with the label ``llm <mode>``
 # The slot asked again when an operation of this kind could not be used (anything else names no slot).
 _SLOT_BY_OP = {
     "add_market": "markets", "remove_market": "markets", "modify_market": "markets",
@@ -227,6 +228,20 @@ class _Cv:
 
 
 @dataclass
+class FeedbackDraft:
+    """A proposal request built from the user's 👎 (``src/bot/feedback.py``), run on the worker.
+
+    ``parts`` is the request text (job titles and masked notes); ``header`` (HTML) precedes the proposal;
+    ``on_done(True)`` when a proposal was shown or the model found nothing to propose, ``on_done(False)`` when
+    nothing reached the user (no model, no consent, a failure, an open interview or question): the caller then
+    releases its once-per-7-days claim so a later 👎 can ask again."""
+
+    parts: List[str]
+    header: str
+    on_done: Callable[[bool], None]
+
+
+@dataclass
 class _Buffer:
     """One request while it waits for its debounce window to close (or an upload / released consent text)."""
 
@@ -252,6 +267,10 @@ class _Buffer:
     # The member who sent the text parts: members share the owner's chat id, and the debounce merges only
     # one person's parts (None: unknown, e.g. in tests that build buffers directly).
     sender: Optional[int] = None
+    # ``task``: a worker job of another module (a feedback reply read by the model); ``draft``: a proposal
+    # from feedback (``feedback_proposal``). Both run in arrival order with the chat's other requests.
+    task: Optional[Callable[[], None]] = None
+    draft: Optional[FeedbackDraft] = None
 
     def due(self, now: float) -> bool:
         return self.immediate or now - self.last >= DEBOUNCE_SECONDS
@@ -523,6 +542,39 @@ class ConversationService:
 
     def on_ok(self, update: Update) -> List[OutgoingMessage]:
         return self._confirm(update.chat_id, None, None)
+
+    # --- poller thread: work from the feedback module ----------------------------------------
+
+    def queue_task(self, chat_id: int, task: Callable[[], None]) -> bool:
+        """Run ``task`` on the worker after the chat's earlier requests; False when the queue is full."""
+        with self._cond:
+            if len(self._buffers) >= MAX_QUEUED_REQUESTS:
+                return False
+            self._buffers.append(
+                _Buffer(chat_id, [], 0, self._clock(), closed=True, immediate=True, action="task", task=task)
+            )
+            self._cond.notify_all()
+        return True
+
+    def queue_feedback_proposal(self, chat_id: int, draft: FeedbackDraft) -> bool:
+        """Draft a proposal from feedback on the worker; False when the queue is full (nothing queued)."""
+        with self._cond:
+            if len(self._buffers) >= MAX_QUEUED_REQUESTS:
+                return False
+            self._buffers.append(
+                _Buffer(chat_id, [], 0, self._clock(), closed=True, immediate=True, action="feedback_proposal",
+                        draft=draft)
+            )
+            self._cond.notify_all()
+        return True
+
+    def llm_ready(self, chat_id: int, *, worker: bool = False) -> bool:
+        """A configured language model and the current LLM consent of the (shared) chat (``worker``: called on
+        the worker thread, which reads through its own database instance)."""
+        llm = self._ctx.chat_llm
+        if self._translator is None or (llm is not None and not llm.available()):
+            return False
+        return (self._wconv if worker else self._conv).has_consent(chat_id, CONSENT_VERSION)
 
     def on_cancel(self, update: Update) -> List[OutgoingMessage]:
         """Discard everything in flight: buffer, held text, running request, clarification and proposal."""
@@ -853,7 +905,7 @@ class ConversationService:
         snapshot = self._profiles.read_snapshot()
         if (snapshot.version if snapshot is not None else 0) != taken.base_version:
             return _reply(CONFLICT_REPLY)
-        if taken.mode in _INTERVIEW_PROPOSAL_MODES:
+        if taken.mode in _LLM_LABEL_MODES:
             label = f"llm {taken.mode}"
         else:
             label = f"chat change ({len(operations)} operations)"
@@ -1046,6 +1098,16 @@ class ConversationService:
     def _run(self, work: _Work, request_id: str) -> None:
         buffer = work.buffer
         chat_id = buffer.chat_id
+        if buffer.action == "task" and buffer.task is not None:
+            if not self._stale(work):
+                try:  # another module's job: its failure must not reset this chat's conversation
+                    buffer.task()
+                except Exception as exc:
+                    logger.warning("conversation task %s failed: %s", request_id, type(exc).__name__)
+            return
+        if buffer.action == "feedback_proposal" and buffer.draft is not None:
+            self._run_feedback_proposal(work, buffer.draft, request_id)
+            return
         if buffer.action == "begin":
             self._begin(work, request_id)
             return
@@ -1266,6 +1328,50 @@ class ConversationService:
             self._reset_state(chat_id)
             return
         self._send(chat_id, _reply(QUESTION_PREFIX + esc(clarification.question)))
+
+    # --- worker thread: a proposal from feedback -------------------------------------------------------
+
+    def _run_feedback_proposal(self, work: _Work, draft: FeedbackDraft, request_id: str) -> None:
+        """One translator call over the 👎 examples; the proposal follows the usual one-pending-proposal rule.
+
+        Nothing is drafted while an interview or a clarifying question is open, without consent or without a
+        model; those (and any failure) report ``on_done(False)``. The user did not ask for it, so a failure sends
+        nothing; "nothing to propose" sends nothing either but counts as asked."""
+        chat_id = work.buffer.chat_id
+        shown = False
+        asked = False
+        try:
+            state = self._wconv.get_state(chat_id).state
+            if self._translator is None or self._stale(work) or state in (STATE_CLARIFICATION, STATE_INTERVIEW) \
+                    or not self._wconv.has_consent(chat_id, CONSENT_VERSION):
+                logger.info("feedback proposal %s skipped", request_id)
+                return
+            snapshot = self._wprofiles.read_snapshot()
+            outcome = self._translator.translate(
+                draft.parts, snapshot, mode="feedback", request_id=request_id, allow_clarify=False
+            )
+        except StopRequested:
+            return
+        except (TranslationProblem, ProfileValidationError):
+            asked = True  # the model saw the examples and had nothing usable: do not ask again for a while
+            logger.info("feedback proposal %s: nothing to propose", request_id)
+            return
+        except Exception as exc:  # ChatLLMError and anything else: the type name only, never the text
+            logger.warning("feedback proposal %s failed: %s", request_id, type(exc).__name__)
+            return
+        else:
+            if isinstance(outcome, Proposal):
+                try:
+                    shown = self._store_proposal(work, outcome, "feedback", header=draft.header)
+                except Exception as exc:  # unasked for: a failure sends nothing and resets nothing
+                    logger.warning("feedback proposal %s not stored: %s", request_id, type(exc).__name__)
+            else:
+                asked = True
+        finally:
+            try:
+                draft.on_done(shown or asked)
+            except Exception as exc:
+                logger.warning("feedback proposal %s: on_done failed: %s", request_id, type(exc).__name__)
 
     # --- worker thread: the interview ----------------------------------------------------------------
 
@@ -1805,15 +1911,23 @@ class ConversationService:
             return [], []
 
     def _store_proposal(
-        self, work: _Work, proposal: Proposal, mode: str, guard: Optional[Callable[[], bool]] = None
-    ) -> None:
-        """Store and send a proposal. ``guard`` (a compare-and-set) runs inside the ``_state_lock`` block before
-        anything is written; False stores nothing. Extras and sends stay outside the lock. Storing ends any
-        interview: the row's context (with its facts) is replaced by None."""
+        self,
+        work: _Work,
+        proposal: Proposal,
+        mode: str,
+        guard: Optional[Callable[[], bool]] = None,
+        header: Optional[str] = None,
+    ) -> bool:
+        """Store and send a proposal; True when it was delivered and is still the pending one. ``guard`` (a
+        compare-and-set) runs inside the ``_state_lock`` block before anything is written; False stores nothing.
+        Extras and sends stay outside the lock. Storing ends any interview: the row's context (with its facts)
+        is replaced by None. ``header`` (HTML) is sent as its own message before the proposal."""
         chat_id = work.buffer.chat_id
         change_id = secrets.token_hex(4)
         warnings, backtest_lines = self._proposal_extras(proposal)
         messages = render_proposal(proposal, change_id, backtest_lines=backtest_lines, warnings=warnings)
+        if header:
+            messages = [OutgoingMessage(header)] + messages
         pending = PendingChange(
             chat_id=chat_id,
             change_id=change_id,
@@ -1824,12 +1938,12 @@ class ConversationService:
             created_at=self._clock(),
         )
         if self._stale(work):
-            return
+            return False
         with self._state_lock:
             if self._interview_row_blocks(work):
-                return
+                return False
             if guard is not None and not guard():
-                return
+                return False
             superseded = self._wconv.put_pending(pending)
             self._wconv.set_state(chat_id, STATE_CONFIRM, None, self._clock())
         if superseded is not None:
@@ -1841,7 +1955,7 @@ class ConversationService:
             with self._state_lock:
                 self._wconv.take_pending(chat_id, change_id)
             self._reset_state(chat_id)
-            return
+            return False
         if superseded is not None:
             self._send(chat_id, _reply(SUPERSEDED_REPLY))
         last_id, complete = self._send_checked(chat_id, messages)
@@ -1851,11 +1965,12 @@ class ConversationService:
             self._reset_state(chat_id)
             self._clear_buttons(chat_id, last_id)
             self._send(chat_id, _reply(DELIVERY_FAILED_REPLY))
-            return
+            return False
         self._wconv.set_pending_message(chat_id, change_id, last_id)
         current = self._wconv.get_pending(chat_id)
         if current is None or current.change_id != change_id:  # confirmed or cancelled while it was being sent
             self._clear_buttons(chat_id, last_id)
+        return True
 
     # --- sending -----------------------------------------------------------------------------------
 
