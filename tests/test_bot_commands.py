@@ -429,6 +429,7 @@ def test_requeue_thresholds_reports_a_non_zero_rebucket(router, db, store):
         )
     reply = send(router, "/requeue thresholds")
     assert "checked: 1, changed: 1, skipped (missing stored fields): 0, to digest: 1, to dismissed: 0" in reply
+    assert "too old: 0, no facts (location/language not re-decided): 0, explanations updated: 0" in reply
     assert "  - &lt;b&gt;Scored&lt;/b&gt;" in reply and "<b>" not in reply
     assert db.get_job_by_id(job_id).notification_status == "pending"
 
@@ -590,7 +591,8 @@ def test_help_lists_every_command(router):
         for name, description in COMMANDS:
             assert f"/{name} - " in reply
     names = [name for name, _ in COMMANDS]
-    assert names[:7] == ["help", "profile", "roles", "markets", "exclusions", "preview", "dropped"]
+    assert names[:8] == ["help", "profile", "roles", "markets", "exclusions", "preview", "dropped", "rejected"]
+    assert names[names.index("threshold") + 1:names.index("threshold") + 3] == ["languages", "locations"]
     assert {"setup", "stats", "test", "undo", "history", "restore", "requeue", "run_now"} <= set(names)
     assert len(names) == len(set(names))
     for name, description in COMMANDS:
@@ -683,13 +685,13 @@ def test_mutating_set_matches_spec(router):
     assert MUTATING_COMMANDS == frozenset(
         {"/add_role", "/remove_role", "/add_market", "/exclude", "/threshold", "/pause", "/resume",
          "/run_now", "/undo", "/restore", "/requeue", "/setup", "/test", "/ok", "/cancel", "/digest",
-         "/invite", "/remove_member"}
+         "/invite", "/remove_member", "/languages", "/locations"}
     )
     for command in MUTATING_COMMANDS:
         assert router.is_mutating(parse_update(message_update(1, f"{command} x")))
         assert router.is_mutating(parse_update(message_update(1, f"{command.upper()}@bot x")))
     for command in ("/help", "/start", "/profile", "/roles", "/markets", "/exclusions", "/preview",
-                    "/dropped", "/history", "/stats", "/members"):
+                    "/dropped", "/history", "/stats", "/members", "/rejected"):
         assert not router.is_mutating(parse_update(message_update(1, command)))
     assert not router.is_mutating(parse_update(message_update(1, "plain text")))
     assert not router.is_mutating(parse_update(callback_update(1, "wz:1")))
@@ -948,3 +950,244 @@ def test_remove_member_refuses_the_owner_and_bad_numbers(members):
         reply = send(router, f"/remove_member {args}".strip())
         assert reply in ("Usage: /remove_member number (see /members)", "There is no member 3. See /members.")
     assert len(state.list_members()) == 2 and changes == []
+
+
+# --- structured preferences: /languages, /locations, the Re-score offer, /rejected ------------------
+
+import json  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from src.bot.commands import RESCORE_CALLBACK, RESCORE_OFFER  # noqa: E402
+
+
+def handle(router: CommandRouter, text: str, update_id: int = 1) -> List[OutgoingMessage]:
+    messages = router.handle(parse_update(message_update(update_id, text)))
+    for message in messages:
+        assert utf16_len(message.text) <= 3800
+    return messages
+
+
+def _offer_markup(message: OutgoingMessage) -> bool:
+    return message.reply_markup == {
+        "inline_keyboard": [[{"text": "Re-score", "callback_data": RESCORE_CALLBACK}]]
+    }
+
+
+def test_rescore_offer_text_and_callback():
+    assert RESCORE_OFFER == "Re-score the jobs of the last 7 days with this setting? No AI calls."
+    assert RESCORE_CALLBACK == "rq:thresholds" and len(RESCORE_CALLBACK.encode()) <= 64
+
+
+def test_languages_shows_sets_and_offers_a_rescore(router, store):
+    reply = send(router, "/languages")
+    assert reply.startswith("Languages: not set: the model judges this from the persona and dealbreakers\n")
+    assert "Usage: /languages en C1, de B1, es native" in reply
+
+    before = version(store)
+    messages = handle(router, "/languages en C1, German b1, es Native")
+    assert version(store) == before + 1
+    text = "\n".join(m.text for m in messages)
+    assert "candidate_languages: (none) -&gt; en C1, de B1, es native" in text
+    assert text.endswith(RESCORE_OFFER) and _offer_markup(messages[-1])
+    assert store.list_versions()[0].label == "set languages"
+
+    assert send(router, "/languages").startswith("Languages: English C1, German B1, Spanish native\n")
+    assert send(router, "/languages en c1, de B1, spanish native") == "No change."
+    assert version(store) == before + 1
+
+    reply = send(router, "/languages none")
+    assert "-&gt; (none)" in reply and version(store) == before + 2
+
+
+def test_languages_refuses_unparsable_text_escaped(router, store):
+    before = version(store)
+    reply = send(router, "/languages <b>Klingon</b> C1")
+    assert reply.startswith("Not applied: ") and "<b>" not in reply and "&lt;b&gt;" in reply
+    assert send(router, "/languages en").startswith("Not applied: no level for 'en'")
+    assert version(store) == before
+
+
+def test_locations_shows_sets_partially_and_clears(router, store):
+    reply = send(router, "/locations")
+    assert reply.startswith("Locations: not set: the model judges this from the persona and dealbreakers\n")
+    assert "Usage: /locations hybrid: Lisbon, Porto; remote: Portugal" in reply
+
+    before = version(store)
+    messages = handle(router, "/locations hybrid: Lisbon, Porto; remote: Portugal")
+    text = "\n".join(m.text for m in messages)
+    assert "work_locations: (none) -&gt; hybrid/on-site: Lisbon, Porto; remote: portugal; unknown: check" in text
+    assert _offer_markup(messages[-1]) and version(store) == before + 1
+    assert store.list_versions()[0].label == "set locations"
+    assert send(router, "/locations").startswith(
+        "Locations: hybrid/on-site: Lisbon, Porto; remote: Portugal; unknown: check\n"
+    )
+
+    reply = send(router, "/locations unknown: reject")
+    assert "remote: portugal; unknown: reject" in reply and version(store) == before + 2
+    assert send(router, "/locations unknown: reject") == "No change."
+    assert send(router, "/locations Hybrid: Lisbon, Porto") == "No change."
+
+    for bad, expected in (("remote: Europe", "Europe is a region"), ("remote: Atlantis", "unknown country"),
+                          ("moon: Lisbon", "unknown part")):
+        reply = send(router, f"/locations {bad}")
+        assert reply.startswith("Not applied: ") and expected in reply, bad
+    assert version(store) == before + 2
+
+    reply = send(router, "/locations none")
+    assert "-&gt; (none)" in reply
+    snapshot = store.read_snapshot()
+    assert not snapshot.fields.work_locations.is_set
+
+
+def test_locations_shows_a_reject_mode_without_places(router, store):
+    send(router, "/locations unknown: reject")
+    reply = send(router, "/locations")
+    assert reply.startswith("Locations: not set: the model judges this from the persona and dealbreakers; "
+                            "unknown: reject\n")
+
+
+def test_profile_lists_languages_and_locations(router):
+    reply = send(router, "/profile")
+    assert "\nLanguages: (unset)\nLocations: (unset)\n" in reply
+    send(router, "/languages en C1, de B1")
+    send(router, "/locations hybrid: Lisbon <HQ>; remote: any")
+    reply = send(router, "/profile")
+    assert "\nLanguages: English C1, German B1\n" in reply
+    assert "\nLocations: hybrid/on-site: Lisbon &lt;HQ&gt;; remote: any country; unknown: check\n" in reply
+
+
+def _scored_reject_candidate(db: Database) -> int:
+    job_id, _ = db.save_job(_job(1, "Scored", eval_status="evaluated", eval_score=5.0, notification_status="dismissed"))
+    with db._get_connection() as conn:
+        conn.execute(
+            "UPDATE jobs SET eval_raw_score = 7.0, eval_is_core_role = 1, eval_bonus_flag = 0, "
+            "eval_hard_reject = 0 WHERE id = ?",
+            (job_id,),
+        )
+    return job_id
+
+
+def test_rescore_button_runs_requeue_thresholds(router, db, control):
+    job_id = _scored_reject_candidate(db)
+    messages = router.handle(parse_update(callback_update(3, RESCORE_CALLBACK)))
+    text = "\n".join(m.text for m in messages)
+    assert "checked: 1, changed: 1, skipped (missing stored fields): 0, to digest: 1" in text
+    assert "explanations updated: 0" in text and "  - Scored" in text
+    assert db.get_job_by_id(job_id).notification_status == "pending"
+
+    control.running = True
+    messages = router.handle(parse_update(callback_update(4, RESCORE_CALLBACK)))
+    assert [m.text for m in messages] == ["A cycle is running; press Re-score again when it has finished."]
+
+    messages = router.handle(parse_update(callback_update(5, "rq:other")))
+    assert [m.text for m in messages] == ["This button is no longer active."]
+
+
+def test_rescore_button_uses_the_cycle_guard(tmp_path, db, store, control, telegram):
+    taken = []
+
+    @contextmanager
+    def guard():
+        taken.append(True)
+        yield False
+
+    ctx = BotContext(
+        db_path=db.db_path, env_path=tmp_path / ".env", settings=Settings(_env_file=None),
+        trigger_cycle=control.trigger, is_cycle_running=control.is_running, scraper=None, cycle_guard=guard,
+    )
+    guarded = CommandRouter(ctx, client=TelegramBotClient("<TOKEN>", transport=telegram.transport))
+    job_id = _scored_reject_candidate(db)
+    messages = guarded.handle(parse_update(callback_update(3, RESCORE_CALLBACK)))
+    assert [m.text for m in messages] == ["A cycle is running; press Re-score again when it has finished."]
+    assert taken == [True] and db.get_job_by_id(job_id).notification_status == "dismissed"
+
+
+def _reject(db: Database, n: int, title: str, *, days_ago: int = 0, company: str = "Example Co", **columns) -> int:
+    job_id, _ = db.save_job(_job(n, title, eval_status="evaluated", eval_score=2.0, notification_status="dismissed",
+                                 eval_cons=columns.pop("cons", []), eval_reasoning=columns.pop("reasoning", None)))
+    columns.setdefault("eval_raw_score", 8.0)
+    columns["company"] = company
+    columns["evaluated_at"] = (datetime.now(timezone.utc) - timedelta(days=days_ago, minutes=n)).isoformat()
+    values = [json.dumps(v) if isinstance(v, list) else v for v in columns.values()]
+    with db._get_connection() as conn:
+        conn.execute(f"UPDATE jobs SET {', '.join(f'{k} = ?' for k in columns)} WHERE id = ?", (*values, job_id))
+    return job_id
+
+
+def _location_reject(db: Database, n: int, title: str, **kw) -> int:
+    return _reject(
+        db, n, title, eval_reject_cause="location", eval_work_mode="onsite", eval_office_city="Munich",
+        eval_location_verdict="mismatch", eval_location_reason="city_outside", **kw,
+    )
+
+
+def test_rejected_without_rejects(router):
+    assert send(router, "/rejected") == "No hard rejects in the last 7 days."
+
+
+def test_rejected_groups_by_cause_with_examples_and_hint(router, db, store):
+    apply_changes(store, [AddRule(Rule("block", "intern", "exact", USER_RULE_REASON, "user"))], label="rule")
+    for n in range(6):
+        _location_reject(db, 10 + n, f"Onsite role {n}")
+    _reject(db, 5, "Remote role", eval_reject_cause="location", eval_work_mode="remote", location="Remote",
+            eval_location_verdict="mismatch", eval_location_reason="remote_country_outside")  # the newest
+    _reject(db, 30, "German role", eval_reject_cause="language", eval_work_mode="remote",
+            eval_language_verdict="gap",
+            eval_language_checks=[{"code": "en", "need": "C1", "have": "C1", "verdict": "ok"},
+                                  {"code": "de", "need": "C1", "have": "B1", "verdict": "gap"},
+                                  {"code": "fr", "need": None, "have": None, "verdict": "gap"}])
+    _reject(db, 40, "Shift role", eval_reject_cause="dealbreaker", cons=["Night shifts <only>", "Low pay"],
+            reasoning="Long reasoning")
+    _reject(db, 41, "Legacy role", eval_hard_reject=1, reasoning="x" * 200)  # before causes were stored
+    _reject(db, 50, "Intern Analyst", eval_reject_cause="title")
+    _reject(db, 51, "Unknown rule role", eval_reject_cause="title")
+    dropped = _prefiltered(db, 60, "Intern Coach")
+    _prefiltered(db, 61, "Stub posting")  # no rule key: not a title rule
+    with db._get_connection() as conn:
+        conn.execute("UPDATE jobs SET pre_filter_rule = 'block:exact:intern' WHERE id = ?", (dropped,))
+    _location_reject(db, 70, "Old role", days_ago=10)
+    _reject(db, 80, "Fine role", eval_score=7.0, eval_raw_score=7.0, eval_work_mode="remote")  # not a reject
+
+    reply = send(router, "/rejected")
+    lines = reply.split("\n")
+    headers = [line for line in lines if line.startswith("<b>")]
+    assert headers == [
+        "<b>Location</b> (7):", "<b>Language</b> (1):", "<b>Dealbreaker (model)</b> (2):", "<b>Title rule</b> (3):",
+    ]
+    location = lines[lines.index(headers[0]) + 1:lines.index(headers[1])]
+    assert len(location) == 5
+    assert "  - Remote role — Example Co: Remote, remote outside your countries" in location
+    assert "  - Onsite role 0 — Example Co: On-site · Munich, outside your cities" in location
+    assert "Onsite role 5" not in reply  # the sixth location reject is only counted
+    assert "  - German role — Example Co: DE C1, you B1; FR required, you —" in reply
+    assert "  - Shift role — Example Co: Night shifts &lt;only&gt;" in reply
+    assert "  - Legacy role — Example Co: " + "x" * 77 + "..." in reply
+    assert "  - Intern Analyst — Example Co: EXCLUDED_USER_TERM: 'Intern'" in reply
+    assert "  - Unknown rule role — Example Co: a title rule" in reply
+    assert "  - Intern Coach — Example Co: EXCLUDED_USER_TERM: x" in reply
+    assert "Stub posting" not in reply and "Old role" not in reply and "Fine role" not in reply
+    assert lines[-1] == "Too strict? See /locations, /languages, /exclusions, or describe the change in a message."
+    assert "<only>" not in reply
+
+
+def test_rejected_shows_the_place_the_decision_read(router, db):
+    _reject(db, 1, "Remote role", eval_reject_cause="location", eval_work_mode="remote", eval_office_city="Lisbon",
+            location="Remote, Germany", eval_location_verdict="mismatch",
+            eval_location_reason="remote_country_outside")
+    # unknown work mode on a board-verified remote job: decided as remote, so the remote country shows
+    _reject(db, 2, "Verified role", eval_reject_cause="location", eval_work_mode="unknown",
+            eval_office_city="Lisbon", location="Remote, Austria", eval_location_verdict="mismatch",
+            eval_location_reason="remote_country_outside")
+    reply = send(router, "/rejected")
+    assert "  - Remote role — Example Co: Remote · Germany, remote outside your countries" in reply
+    assert "  - Verified role — Example Co: Work mode not stated · Austria, remote outside your countries" in reply
+    assert "Lisbon" not in reply
+
+
+def test_rejected_escapes_titles_and_places(router, db):
+    _reject(db, 1, "<i>Role</i> & co", company="<b>Corp</b>", eval_reject_cause="location", eval_work_mode="hybrid",
+            eval_office_city="Lisbon <HQ>", eval_location_verdict="mismatch", eval_location_reason="city_outside")
+    reply = send(router, "/rejected")
+    assert "  - &lt;i&gt;Role&lt;/i&gt; &amp; co — &lt;b&gt;Corp&lt;/b&gt;: Hybrid · Lisbon &lt;HQ&gt;, outside your cities" in reply
+    assert "<i>" not in reply and "<HQ>" not in reply

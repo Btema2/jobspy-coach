@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field, fields as dc_fields, replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple, TypeVar, Union
 
+from src.evaluator.places import city_key
 from src.filters.seniority import SENIORITY_LEVELS
 from src.profile.compiler import (
     KNOWN_COUNTRIES,
@@ -29,7 +30,12 @@ from src.profile.errors import (
     VersionConflict,
 )
 from src.profile.legacy_seed import SEED_RULES
+from src.profile.preferences import format_candidate_languages, format_work_locations
 from src.profile.snapshot import (
+    ANY_COUNTRY,
+    LANGUAGE_LEVELS,
+    UNKNOWN_MODES,
+    CandidateLanguage,
     Market,
     PinnedQuery,
     ProfileFields,
@@ -38,6 +44,7 @@ from src.profile.snapshot import (
     RoleTerm,
     Rule,
     VersionInfo,
+    WorkLocations,
 )
 from src.profile.store import KEEP_VERSIONS, ProfileStore
 
@@ -53,6 +60,9 @@ MIN_DIGEST_EXCLUSIVE = 3.0
 MAX_WOW = 10.0
 FALLBACK_WOW_THRESHOLD = 8.5
 FALLBACK_DIGEST_THRESHOLD = 6.5
+MAX_CANDIDATE_LANGUAGES = 20
+MAX_WORK_CITIES = 20
+MAX_REMOTE_COUNTRIES = 60
 
 RULE_SOURCES = frozenset({"user", "llm", "import", "seed"})
 _TEXT_FIELDS = (
@@ -63,6 +73,8 @@ _LONG_TEXT_FIELDS = frozenset(
     {"persona", "core_role_definition", "adjacent_role_definition", "dealbreakers", "bonus_criteria"}
 )
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}$")
+_CANDIDATE_CODE_RE = re.compile(r"[a-z]{2}")
+_CEFR_RE = re.compile(r"[abc][12]", re.IGNORECASE)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ID_SEPARATOR_RE = re.compile(r"[;=]")  # keep parse_expanded_query_id unambiguous
 _SEED_BY_KEY = {(s.kind, s.pattern, s.reason) for s in SEED_RULES}
@@ -182,12 +194,30 @@ def _index_of(items: Sequence[_T], key: Callable[[_T], str], name: str, what: st
     raise ProfileValidationError(f"no {what} named '{name}'")
 
 
+def _all_text(values: Any) -> bool:
+    return isinstance(values, (tuple, list)) and all(isinstance(v, str) for v in values)
+
+
 def _set_field(fields: ProfileFields, name: str, value: Any) -> ProfileFields:
     names = [f.name for f in dc_fields(ProfileFields)]
     if name not in names:
         raise ProfileValidationError(f"unknown profile field '{name}'")
     default = getattr(ProfileFields(), name)
-    if name in _TEXT_FIELDS:
+    if name == "candidate_languages":
+        ok = isinstance(value, (tuple, list)) and all(
+            isinstance(x, CandidateLanguage) and isinstance(x.code, str) and isinstance(x.level, str) for x in value
+        )
+        value = tuple(value) if ok else value
+    elif name == "work_locations":
+        ok = (
+            isinstance(value, WorkLocations)
+            and _all_text(value.hybrid_onsite_cities)
+            and _all_text(value.remote_countries)
+            and isinstance(value.unknown_mode, str)
+        )
+        if ok:
+            value = WorkLocations(tuple(value.hybrid_onsite_cities), tuple(value.remote_countries), value.unknown_mode)
+    elif name in _TEXT_FIELDS:
         ok = isinstance(value, str) or (value is None and default is None)
     elif isinstance(default, bool):
         ok = isinstance(value, bool)
@@ -283,6 +313,28 @@ def _norm_token(value: str) -> str:
     return value.strip().lower()
 
 
+def _norm_level(level: str) -> str:
+    text = level.strip()
+    if text.lower() == "native":
+        return "native"
+    return text.upper() if _CEFR_RE.fullmatch(text) else text
+
+
+def _norm_preferences(fields: ProfileFields) -> ProfileFields:
+    languages = tuple(
+        CandidateLanguage(lang.code.strip().lower(), _norm_level(lang.level)) for lang in fields.candidate_languages
+    )
+    wl = fields.work_locations
+    locations = WorkLocations(
+        hybrid_onsite_cities=tuple(" ".join(city.split()) for city in wl.hybrid_onsite_cities),
+        remote_countries=tuple(
+            ANY_COUNTRY if c.strip().lower() == ANY_COUNTRY else canonical_country(c) for c in wl.remote_countries
+        ),
+        unknown_mode=wl.unknown_mode.strip().lower(),
+    )
+    return replace(fields, candidate_languages=languages, work_locations=locations)
+
+
 def normalise_snapshot(snap: ProfileSnapshot) -> ProfileSnapshot:
     """Canonical form of values that have one obvious spelling (see the module docstring)."""
     roles = tuple(
@@ -318,7 +370,7 @@ def normalise_snapshot(snap: ProfileSnapshot) -> ProfileSnapshot:
         replace(r, term=r.term.strip()) if r.match_mode != "pattern" else r for r in snap.rules
     )
     level = snap.fields.target_level
-    fields = snap.fields
+    fields = _norm_preferences(snap.fields)
     if level is not None:
         fields = replace(fields, target_level=level.strip().lower() or None)
     return replace(snap, fields=fields, roles=roles, markets=markets, pinned_queries=pinned, rules=rules)
@@ -372,6 +424,54 @@ def _validate_fields(f: ProfileFields, problems: List[str]) -> None:
         problems.append(f"bonus_points {f.bonus_points:g} must be between 0 and {MAX_BONUS_POINTS:g}")
     if f.max_calls_per_cycle < 1:
         problems.append(f"max_calls_per_cycle {f.max_calls_per_cycle} must be at least 1")
+
+
+def _validate_preferences(f: ProfileFields, problems: List[str]) -> None:
+    languages = f.candidate_languages
+    if len(languages) > MAX_CANDIDATE_LANGUAGES:
+        problems.append(f"{len(languages)} candidate languages; at most {MAX_CANDIDATE_LANGUAGES} are allowed")
+    seen: set = set()
+    for lang in languages:
+        label = f"candidate language '{lang.code[:20]}'"
+        if not _CANDIDATE_CODE_RE.fullmatch(lang.code):
+            problems.append(f"{label} must be a two-letter lower-case code such as 'en'")
+        if lang.level not in LANGUAGE_LEVELS:
+            problems.append(f"{label}: level '{lang.level[:20]}' must be one of {', '.join(LANGUAGE_LEVELS)}")
+        if lang.code in seen:
+            problems.append(f"{label} is listed twice")
+        seen.add(lang.code)
+
+    wl = f.work_locations
+    if len(wl.hybrid_onsite_cities) > MAX_WORK_CITIES:
+        problems.append(
+            f"{len(wl.hybrid_onsite_cities)} hybrid/on-site cities; at most {MAX_WORK_CITIES} are allowed"
+        )
+    seen = set()
+    for city in wl.hybrid_onsite_cities:
+        label = f"city '{city[:30]}'"
+        if _CONTROL_RE.search(city):
+            problems.append(f"{label} must not contain control characters or line breaks")
+        if not 1 <= len(city.strip()) <= MAX_NAME_CHARS or city != city.strip():
+            problems.append(f"{label} must be 1-{MAX_NAME_CHARS} characters without leading or trailing spaces")
+        key = city_key(city)
+        if key in seen:
+            problems.append(f"{label} is listed twice")
+        seen.add(key)
+
+    countries = wl.remote_countries
+    if len(countries) > MAX_REMOTE_COUNTRIES:
+        problems.append(f"{len(countries)} remote countries; at most {MAX_REMOTE_COUNTRIES} are allowed")
+    if ANY_COUNTRY in countries and len(countries) > 1:
+        problems.append(f"remote country '{ANY_COUNTRY}' must be the only entry")
+    seen = set()
+    for country in countries:
+        if country != ANY_COUNTRY and country not in KNOWN_COUNTRIES:
+            problems.append(f"remote country '{country[:30]}' is unknown")
+        if country in seen:
+            problems.append(f"remote country '{country[:30]}' is listed twice")
+        seen.add(country)
+    if wl.unknown_mode not in UNKNOWN_MODES:
+        problems.append(f"unknown_mode '{wl.unknown_mode[:20]}' must be one of {', '.join(UNKNOWN_MODES)}")
 
 
 def _validate_roles(snap: ProfileSnapshot, problems: List[str]) -> None:
@@ -469,6 +569,7 @@ def validate_snapshot(new: ProfileSnapshot, old: Optional[ProfileSnapshot]) -> L
     """Pure validation; an empty list means valid. ``old`` is the snapshot being replaced (or None)."""
     problems: List[str] = []
     _validate_fields(new.fields, problems)
+    _validate_preferences(new.fields, problems)
     _validate_roles(new, problems)
     _validate_markets(new, problems)
     _validate_pinned(new, problems)
@@ -506,6 +607,10 @@ def _show(value: Any) -> str:
     return _one_line(value)
 
 
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
 def _term_line(sign: str, term: RoleTerm, role: str) -> str:
     lang = f" [{_one_line(term.language)}]" if term.language else ""
     return f"{sign} term {_one_line(term.term)}{lang} (role {_one_line(role)})"
@@ -531,6 +636,10 @@ def diff_snapshots(old: Optional[ProfileSnapshot], new: ProfileSnapshot) -> List
             continue
         if f.name in _LONG_TEXT_FIELDS:
             lines.append(f"{f.name}: {len(a or '')} -> {len(b or '')} chars")
+        elif f.name == "candidate_languages":
+            lines.append(f"{f.name}: {_flat(format_candidate_languages(a))} -> {_flat(format_candidate_languages(b))}")
+        elif f.name == "work_locations":
+            lines.append(f"{f.name}: {_flat(format_work_locations(a))} -> {_flat(format_work_locations(b))}")
         else:
             lines.append(f"{f.name}: {_show(a)} -> {_show(b)}")
 

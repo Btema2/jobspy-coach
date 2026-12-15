@@ -643,6 +643,28 @@ def test_resume_via_chat_triggers_cycle(svc, clock, translator, telegram, contro
     assert store.read_snapshot().fields.paused is False
 
 
+def test_confirmed_preference_change_offers_a_rescore(svc, clock, translator, telegram, store):
+    from src.bot.commands import RESCORE_CALLBACK, RESCORE_OFFER
+
+    data = propose(svc, clock, translator, telegram, {
+        "op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "de", "level": "B1"}],
+    })
+    reply = svc.on_callback(callback(data))
+    assert "candidate_languages: (none) -&gt; en C1, de B1" in texts(reply)
+    assert reply[-1].text.endswith("\n" + RESCORE_OFFER)
+    assert reply[-1].reply_markup == {"inline_keyboard": [[{"text": "Re-score", "callback_data": RESCORE_CALLBACK}]]}
+
+    data = propose(svc, clock, translator, telegram, {
+        "op": "set_work_locations", "hybrid_onsite_cities": ["Porto"], "remote_countries": [],
+    })
+    reply = svc.on_callback(callback(data))
+    assert reply[-1].text.endswith(RESCORE_OFFER) and reply[-1].reply_markup is not None
+
+    data = propose(svc, clock, translator, telegram, add_role("<ROLE2>"))
+    reply = svc.on_callback(callback(data))
+    assert RESCORE_OFFER not in texts(reply) and all(m.reply_markup is None for m in reply)
+
+
 # --- bare words, /ok, /cancel --------------------------------------------------------------------
 
 
@@ -2038,6 +2060,43 @@ def test_unknown_country_reasks_the_markets_question(svc, clock, telegram, turns
     assert len(turns.draft_calls) == 2
     assert turns.draft_calls[1]["state"]["facts"]["markets"] == "Germany and remote"
     assert conv_store.get_pending(111) is not None
+
+
+def test_unknown_remote_country_reasks_the_markets_question(svc, clock, telegram, turns, conv_store):
+    start_interview(svc, clock, telegram)
+    for text in SIX_SHORT[:-1]:
+        answer(svc, clock, text)
+    turns.add_draft(prop({"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon"],
+                          "remote_countries": ["Atlantis"]}))
+    answer(svc, clock, SIX_SHORT[-1])
+    shown = sent(telegram)
+    assert any(t.startswith("Not applied: Unknown country") for t in shown)
+    assert shown[-1] == conv.esc(QUESTIONS["markets"])
+    assert iv_context(conv_store)["current"] == "markets"
+
+
+@pytest.mark.parametrize("op, slot, problem", [
+    ({"op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "en", "level": "B2"}]},
+     "languages", "English is listed twice"),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon", "Lisboa"], "remote_countries": []},
+     "markets", "'Lisbon' and 'Lisboa' are the same city"),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": ["any", "Portugal"]},
+     "markets", "'any' already means every country"),
+])
+def test_a_failing_preference_operation_reasks_its_question(svc, clock, telegram, turns, conv_store, op, slot, problem):
+    nonce = start_interview(svc, clock, telegram)
+    for text in SIX_SHORT[:-1]:
+        answer(svc, clock, text)
+    turns.add_draft(prop(op))
+    answer(svc, clock, SIX_SHORT[-1])  # the draft starts by itself and the operation cannot be used
+    shown = sent(telegram)
+    assert any(t.startswith("Not applied: " + conv.esc(problem)) for t in shown)
+    assert shown[-1] == conv.esc(QUESTIONS[slot])
+    context = iv_context(conv_store)
+    assert context["status"][slot] == "empty" and context["current"] == slot
+    assert slot not in context["facts"]
+    assert svc._interview[111] == (nonce, slot)
+    assert iv_buttons(telegram) == ["retry", "draft", "guided"]
 
 
 def test_reask_after_the_question_cap_is_still_asked(svc, clock, telegram, turns, conv_store):

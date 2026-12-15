@@ -172,6 +172,24 @@ def test_profile_preview_shows_paused_starter(isolated):
     assert "Calls per cycle: 0" in result.output
 
 
+def test_profile_preview_shows_languages_and_locations(isolated):
+    runner.invoke(app, ["init", "--skip-credentials", "--no-start"])
+    result = runner.invoke(app, ["profile", "preview"])
+    assert "Languages: (unset)\n" in result.output and "Locations: (unset)\n" in result.output
+
+    from src.profile.ops import SetField, apply_changes
+    from src.profile.snapshot import CandidateLanguage, WorkLocations
+
+    apply_changes(_store(isolated), [
+        SetField("candidate_languages", (CandidateLanguage("en", "C1"), CandidateLanguage("es", "native"))),
+        SetField("work_locations", WorkLocations(("Lisbon", "[Porto]"), ("portugal",), "reject")),
+    ], label="prefs")
+    result = runner.invoke(app, ["profile", "preview"])
+    assert result.exit_code == 0, result.output
+    assert "Languages: English C1, Spanish native\n" in result.output
+    assert "Locations: hybrid/on-site: Lisbon, [Porto]; remote: Portugal; unknown: reject\n" in result.output
+
+
 def test_profile_preview_without_profile_exits_nonzero():
     result = runner.invoke(app, ["profile", "preview"])
 
@@ -406,6 +424,7 @@ def test_requeue_thresholds_cli(isolated):
     dry = runner.invoke(app, ["requeue", "--thresholds", "--dry-run"])
     assert dry.exit_code == 0, dry.output
     assert "changed: 1" in dry.output and "to digest: 1" in dry.output
+    assert "no facts (location/language not re-decided): 0, explanations updated: 0" in dry.output
     assert db.get_job_by_id(job_id).notification_status == "dismissed"
 
     live = runner.invoke(app, ["requeue", "--thresholds"])

@@ -989,3 +989,157 @@ def test_build_chain_from_settings_forwards_the_env_thresholds():
     chain = build_chain_from_settings(settings, system_prompt="p")
     policy = chain._get_default_policy()
     assert (policy.wow_threshold, policy.digest_threshold, policy.core_cap) == (9.0, 7.0, 8.9)
+
+
+# ---------- fact mode: location and languages decided in code ----------
+
+from src.profile.snapshot import CandidateLanguage, WorkLocations  # noqa: E402
+
+LISBON_ONLY = ScoringPolicy(
+    system_prompt="P", core_cap=8.4, work_locations=WorkLocations(("Lisbon",), ("portugal",), "check")
+)
+LANGUAGES = ScoringPolicy(
+    system_prompt="P", core_cap=8.4,
+    candidate_languages=(CandidateLanguage("en", "C1"), CandidateLanguage("de", "B1")),
+)
+
+
+def _evaluate(policy, job=None, **overrides):
+    nim = FakeProvider("nim", [payload(**overrides)])
+    return make_chain(nim).evaluate_job(job or make_job(), policy=policy)
+
+
+def test_fact_mode_location_mismatch_rejects_and_logs(caplog):
+    job = make_job(title="Product Designer", location="Munich, Germany", description="SECRET DESCRIPTION " * 20)
+    with caplog.at_level(logging.INFO, logger="src.evaluator.chain"):
+        result = _evaluate(LISBON_ONLY, job, score=9.0, is_core_role=True, work_mode="onsite")
+    assert result.score == 2.0 and result.raw_score == 9.0
+    assert (result.location_verdict, result.location_reason) == ("mismatch", "city_outside")
+    assert result.language_verdict is None and result.language_checks == []
+    assert result.reject_cause == "location"
+    assert result.fit is not None and result.fit.reject is True
+    assert result.work_mode == "onsite" and result.office_city is None
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Fit:")]
+    assert len(lines) == 1
+    assert "'Product Designer'" in lines[0] and "mismatch" in lines[0] and "city_outside" in lines[0]
+    assert "final score 2" in lines[0]
+    assert "SECRET" not in caplog.text
+
+
+def test_fact_mode_language_stretch():
+    result = _evaluate(
+        LANGUAGES, score=9.0, is_core_role=True, work_mode="remote",
+        required_languages=[{"code": "German", "level": "B2", "quote": "German B2"},
+                            {"code": "en", "level": "fluent"}],
+    )
+    assert result.score == 8.0
+    assert result.language_verdict == "stretch"
+    assert result.language_checks == [
+        {"code": "de", "need": "B2", "have": "B1", "verdict": "stretch"},
+        {"code": "en", "need": "B2", "have": "C1", "verdict": "ok"},
+    ]
+    assert result.location_verdict is None and result.reject_cause is None
+    assert [(f.code, f.level) for f in result.required_languages] == [("de", "B2"), ("en", "B2")]
+    assert result.fit.stretch is True
+
+
+@pytest.mark.parametrize("unknown_mode", ["check", "reject"])
+def test_fact_mode_answer_without_facts_decides_nothing(caplog, unknown_mode):
+    """No work mode in the answer (a model that ignored instruction 7, an old-shape answer): nothing is stored
+    as a fact and nothing is decided; the job is never rejected for it and never reaches WOW."""
+    policy = ScoringPolicy(
+        system_prompt="P", wow_threshold=9.0, core_cap=None,
+        work_locations=WorkLocations(("Lisbon",), ("portugal",), unknown_mode),
+        candidate_languages=(CandidateLanguage("en", "C1"),),
+    )
+    job = make_job(title="Product Designer", location="Munich, Germany", description="SECRET DESCRIPTION " * 20)
+    with caplog.at_level(logging.INFO, logger="src.evaluator.chain"):
+        result = _evaluate(policy, job, score=9.5, is_core_role=True, office_city="Munich",
+                           required_languages=[{"code": "de", "level": "C2", "quote": "QUOTED"}])
+    assert result.raw_score == 9.5 and result.score == 8.9  # wow - 0.1, not a reject
+    assert (result.work_mode, result.office_city, result.required_languages) == (None, None, [])
+    assert (result.location_verdict, result.location_reason) == ("unclear", "facts_missing")
+    assert result.language_verdict is None and result.language_checks == []
+    assert result.reject_cause is None
+    fit = result.fit
+    assert (fit.reject, fit.check_location, fit.stretch, fit.language, fit.language_checks) == (
+        False, True, False, None, ())
+    titled = [r for r in caplog.records if "Product Designer" in r.getMessage()]
+    assert len(titled) == 1 and titled[0].levelno == logging.INFO
+    assert titled[0].getMessage().startswith("Facts missing:")
+    assert "SECRET" not in caplog.text and "QUOTED" not in caplog.text and "Munich" not in caplog.text
+
+
+def test_fact_mode_answer_without_facts_and_only_languages_set():
+    result = _evaluate(LANGUAGES, make_job(location="Remote"), score=10.0, is_core_role=True,
+                       required_languages=[{"code": "de", "level": "C2"}])
+    assert result.score == 8.4  # never WOW, never a language gap from a list the answer did not mark as facts
+    # no location verdict without a work-location preference, but the reason marks the missing facts, so a
+    # re-score keeps the job below WOW
+    assert result.location_verdict is None and result.location_reason == "facts_missing"
+    assert result.language_verdict is None and result.reject_cause is None
+    assert result.work_mode is None and result.required_languages == []
+    assert result.fit.check_location is True and result.fit.reject is False
+
+
+@pytest.mark.parametrize("work_mode", [None, "unknown", 42])
+def test_fact_mode_explicit_null_work_mode_is_unknown_and_keeps_the_languages(work_mode):
+    """Only an absent ``work_mode`` key means the model ignored the instruction; an explicit null (or a value
+    the schema cannot read) is the model saying it does not know: ``unknown``, with the other facts kept."""
+    policy = ScoringPolicy(
+        system_prompt="P", core_cap=8.4,
+        candidate_languages=(CandidateLanguage("en", "C1"), CandidateLanguage("es", "native")),
+    )
+    result = _evaluate(policy, make_job(location="Remote"), score=9.5, is_core_role=True, work_mode=work_mode,
+                       office_city="Munich", required_languages=[{"code": "de", "level": "C2"}])
+    assert result.work_mode == "unknown" and result.office_city == "Munich"
+    assert [(f.code, f.level) for f in result.required_languages] == [("de", "C2")]
+    assert result.language_verdict == "gap"
+    assert result.language_checks == [{"code": "de", "need": "C2", "have": None, "verdict": "gap"}]
+    assert result.score == 2.0 and result.reject_cause == "language"
+    assert result.location_reason is None  # facts present: not "facts missing"
+
+
+def test_fact_mode_work_mode_unknown_is_a_fact():
+    result = _evaluate(LISBON_ONLY, make_job(location="Remote"), score=10.0, is_core_role=True, work_mode="unknown")
+    assert result.work_mode == "unknown"
+    assert (result.location_verdict, result.location_reason) == ("unclear", "unknown_no_city")
+    assert result.score == 8.4  # check: never WOW
+    assert result.reject_cause is None
+
+
+def test_fact_mode_uses_board_remote_and_source_query():
+    job = make_job(location="Remote", remote_status="verified",
+                   source_query="role=Designer;term=Designer;market=Portugal;country=portugal|indeed")
+    result = _evaluate(LISBON_ONLY, job, score=9.0, is_core_role=True, work_mode="unknown")
+    assert (result.location_verdict, result.location_reason) == ("ok", "remote_ok")
+    assert result.score == 9.0
+
+
+def test_outside_fact_mode_facts_are_cleared_and_pipeline_fields_overwritten():
+    result = _evaluate(
+        ScoringPolicy(system_prompt="P"), score=7.0, work_mode="hybrid", office_city="Lisbon",
+        required_languages=[{"code": "en", "level": "C1"}],
+        location_verdict="ok", location_reason="city_ok", language_verdict="ok",
+        language_checks=[{"code": "en"}], reject_cause="location",
+    )
+    assert (result.work_mode, result.office_city, result.required_languages) == (None, None, [])
+    assert (result.location_verdict, result.location_reason, result.language_verdict) == (None, None, None)
+    assert result.language_checks == [] and result.reject_cause is None and result.fit is None
+
+
+def test_reject_cause_outside_fact_mode():
+    policy = ScoringPolicy(system_prompt="P")
+    assert _evaluate(policy, score=9.0, hard_reject=True).reject_cause == "dealbreaker"
+    assert _evaluate(policy, score=1.5).reject_cause == "dealbreaker"
+    assert _evaluate(policy, score=7.0).reject_cause is None
+    assert _evaluate(ScoringPolicy(system_prompt="P", rules=None), make_job(title="Scrum Master"),
+                     score=7.0).reject_cause == "title"
+
+
+def test_fit_ok_does_not_log(caplog):
+    job = make_job(location="Lisbon, Portugal")
+    with caplog.at_level(logging.INFO, logger="src.evaluator.chain"):
+        result = _evaluate(LISBON_ONLY, job, score=9.0, is_core_role=True, work_mode="hybrid")
+    assert result.score == 9.0 and result.location_verdict == "ok"
+    assert not [r for r in caplog.records if r.getMessage().startswith("Fit:")]

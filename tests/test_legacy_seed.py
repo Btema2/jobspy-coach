@@ -100,14 +100,21 @@ def test_text_upgrades_map_earlier_texts_to_new_per_field():
     assert legacy_seed.LEGACY_V2_ADJACENT_ROLE_DEFINITION != legacy_seed.LEGACY_ADJACENT_ROLE_DEFINITION
 
 
+def _as_schema_2(stored: dict) -> dict:
+    """A dict as a schema-2 binary wrote it: stamp 2, no structured preference keys."""
+    stored["snapshot_schema"] = 2
+    del stored["profile"]["candidate_languages"]
+    del stored["profile"]["work_locations"]
+    return stored
+
+
 def test_snapshot_schema_2_upgrades_the_first_branch_3_seed_text_only():
     fields = ProfileFields(
         core_role_definition=legacy_seed.LEGACY_V2_CORE_ROLE_DEFINITION,
         adjacent_role_definition=legacy_seed.LEGACY_V2_ADJACENT_ROLE_DEFINITION + " Edited.",
         dealbreakers=legacy_seed.LEGACY_DEALBREAKERS,
     )
-    stored = snapshot_to_dict(ProfileSnapshot(fields))
-    assert stored["snapshot_schema"] == 2
+    stored = _as_schema_2(snapshot_to_dict(ProfileSnapshot(fields)))
 
     loaded = snapshot_from_dict(stored).fields
 
@@ -128,7 +135,7 @@ def test_snapshot_schema_1_upgrades_seed_text():
 
     loaded = snapshot_from_dict(stored).fields
 
-    assert SNAPSHOT_SCHEMA == 2
+    assert SNAPSHOT_SCHEMA == 3
     assert loaded.core_role_definition == legacy_seed.LEGACY_CORE_ROLE_DEFINITION
     assert loaded.dealbreakers == legacy_seed.LEGACY_DEALBREAKERS
     assert loaded.adjacent_role_definition == legacy_seed.LEGACY_V1_ADJACENT_ROLE_DEFINITION + " Edited."
@@ -138,9 +145,23 @@ def test_snapshot_schema_1_upgrades_seed_text():
 
 def test_snapshot_schema_2_with_current_or_edited_text_is_untouched():
     for text in (legacy_seed.LEGACY_CORE_ROLE_DEFINITION, legacy_seed.LEGACY_V1_CORE_ROLE_DEFINITION + " Mine."):
-        stored = snapshot_to_dict(ProfileSnapshot(ProfileFields(core_role_definition=text)))
-        assert stored["snapshot_schema"] == 2
+        stored = _as_schema_2(snapshot_to_dict(ProfileSnapshot(ProfileFields(core_role_definition=text))))
         assert snapshot_from_dict(stored).fields.core_role_definition == text
+
+
+def test_snapshot_schema_3_with_current_or_edited_text_is_untouched():
+    for text in (legacy_seed.LEGACY_CORE_ROLE_DEFINITION, legacy_seed.LEGACY_V1_CORE_ROLE_DEFINITION + " Mine."):
+        stored = snapshot_to_dict(ProfileSnapshot(ProfileFields(core_role_definition=text)))
+        assert stored["snapshot_schema"] == 3
+        assert snapshot_from_dict(stored).fields.core_role_definition == text
+
+
+def test_snapshot_schema_3_still_upgrades_an_exact_old_seed_text():
+    # the replacement is idempotent, so applying it to the current stamp is harmless
+    stored = snapshot_to_dict(
+        ProfileSnapshot(ProfileFields(core_role_definition=legacy_seed.LEGACY_V2_CORE_ROLE_DEFINITION))
+    )
+    assert snapshot_from_dict(stored).fields.core_role_definition == legacy_seed.LEGACY_CORE_ROLE_DEFINITION
 
 
 def test_seed_rules_pass_ops_validation():

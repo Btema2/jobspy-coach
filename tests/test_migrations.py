@@ -276,7 +276,6 @@ def test_migration_7_adds_the_run_log_and_health_state_idempotent(tmp_path: Path
     db_file = tmp_path / "m7.db"
     Database(db_file).init_db()
 
-    assert LATEST == 7
     assert _scalar(db_file, "SELECT name FROM schema_version WHERE version = 7") == "health_log"
     assert _cols(db_file, "cycle_log") == {
         "id", "started_at", "ended_at", "skip_reason", "calls_ok", "calls_empty", "calls_failed",
@@ -291,9 +290,95 @@ def test_migration_7_adds_the_run_log_and_health_state_idempotent(tmp_path: Path
         )
         conn.execute("INSERT INTO health_state (key, value) VALUES ('last_morning_at', 'x')")
         conn.execute("DELETE FROM schema_version WHERE version = 7")
-        assert apply_migrations(conn) == 7
+        assert apply_migrations(conn) == LATEST
         conn.commit()
         assert conn.execute("SELECT COUNT(*) FROM cycle_log").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM health_state").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+_PROFILE_NEW = {"candidate_languages", "work_locations"}
+_JOBS_FIT = {
+    "eval_work_mode", "eval_office_city", "eval_required_languages", "eval_location_verdict",
+    "eval_location_reason", "eval_language_verdict", "eval_language_checks", "eval_reject_cause",
+}
+
+
+def _build_v7_db(db_file: Path, monkeypatch) -> None:
+    """A database migrated to version 7 only, with a stored profile row and one evaluated job."""
+    monkeypatch.setattr(migrations, "MIGRATIONS", [m for m in migrations.MIGRATIONS if m[0] <= 7])
+    Database(db_file).init_db()
+    monkeypatch.undo()
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute(
+            "INSERT INTO profile (id, version, persona, wow_threshold, digest_threshold, paused, updated_at) "
+            "VALUES (1, 3, '<PERSONA>', 9.0, 7.0, 1, 'now')"
+        )
+        conn.execute(
+            "INSERT INTO jobs (dedup_hash, site, job_url, title, company, location, description, eval_status, "
+            "eval_score, eval_hard_reject) VALUES ('h8', 'linkedin', 'u', '<TITLE>', '<CO>', "
+            "'Lisbon, Lisbon, Portugal', 'd', 'dismissed', 2.0, 1)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_migration_8_structured_fit_on_an_existing_database(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "m8.db"
+    _build_v7_db(db_file, monkeypatch)
+    assert not (_PROFILE_NEW & _cols(db_file, "profile"))
+    assert not (_JOBS_FIT & _cols(db_file, "jobs"))
+
+    Database(db_file).init_db()
+
+    assert LATEST == 8
+    assert _scalar(db_file, "SELECT name FROM schema_version WHERE version = 8") == "structured_fit"
+    assert _PROFILE_NEW <= _cols(db_file, "profile")
+    assert _JOBS_FIT <= _cols(db_file, "jobs")
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.row_factory = sqlite3.Row
+        profile = conn.execute("SELECT * FROM profile").fetchone()
+        assert profile["candidate_languages"] == "[]" and profile["work_locations"] == "{}"
+        assert profile["version"] == 3 and profile["persona"] == "<PERSONA>"
+        job = conn.execute("SELECT * FROM jobs WHERE dedup_hash = 'h8'").fetchone()
+        assert job["title"] == "<TITLE>" and job["eval_status"] == "dismissed" and job["eval_score"] == 2.0
+        assert all(job[c] is None for c in _JOBS_FIT)
+    finally:
+        conn.close()
+
+    from src.profile.snapshot import WorkLocations
+    from src.profile.store import ProfileStore
+
+    snap = ProfileStore(Database(db_file)).read_snapshot()
+    assert snap is not None and snap.version == 3 and snap.fields.persona == "<PERSONA>"
+    assert snap.fields.wow_threshold == 9.0 and snap.fields.paused is True
+    assert snap.fields.candidate_languages == () and snap.fields.work_locations == WorkLocations()
+
+
+def test_migration_8_second_run_changes_nothing(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "m8twice.db"
+    _build_v7_db(db_file, monkeypatch)
+    Database(db_file).init_db()
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute("DELETE FROM schema_version WHERE version = 8")
+        conn.commit()
+        before = conn.total_changes
+        assert apply_migrations(conn) == LATEST
+        conn.commit()
+        assert conn.total_changes - before == 1  # only the schema_version row
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_fresh_database_has_the_structured_fit_columns(tmp_path: Path):
+    db_file = tmp_path / "fresh8.db"
+    Database(db_file).init_db()
+
+    assert _PROFILE_NEW <= _cols(db_file, "profile")
+    assert _JOBS_FIT <= _cols(db_file, "jobs")

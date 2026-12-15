@@ -22,7 +22,7 @@ _UK: Dict[str, str] = {
         "⭐️ <b>Оцінка: {score} / 10</b>\n\n"
         "💼 <b>Посада:</b> {title}\n"
         "🏢 <b>Компанія:</b> {company}\n"
-        "📍 <b>Локація:</b> {location}{salary_line}{languages_line}\n\n"
+        "📍 <b>Локація:</b> {location}{salary_line}{languages_line}{fit_lines}\n\n"
         "💡 <b>Про вакансію:</b>\n{summary}\n\n"
         "🎯 <b>Чому це WOW:</b>\n{reasoning}"
     ),
@@ -38,7 +38,7 @@ _UK: Dict[str, str] = {
     "digest_footer": "\n<i>Всі позиції збережено в базі. Бажаємо продуктивного дня!</i>",
     "digest_item": (
         "{idx}. ⭐️ <b>{score}/10</b> — <b>{title}</b>\n"
-        "   🏢 {company} | 📍 {location}\n"
+        "   🏢 {company} | 📍 {location}{fit_lines}\n"
         "   💡 {summary}\n"
         "   🔗 <a href=\"{url}\">Переглянути вакансію</a>\n\n"
     ),
@@ -121,6 +121,31 @@ _UK: Dict[str, str] = {
     ),
     "health_period_since": "З {since}",
     "health_period_day": "Останні 24 год",
+    # Fit lines under an alert or digest item (only for jobs with stored facts; see ``templates``).
+    "fit_location_line": "📍 {mode}{place} — {verdict}",
+    "work_mode_remote": "Віддалено",
+    "work_mode_hybrid": "Гібрид",
+    "work_mode_onsite": "В офісі",
+    "work_mode_unknown": "Формат роботи не вказано",
+    "fit_reason_remote_ok": "віддалено у ваших країнах",
+    "fit_reason_remote_not_wanted": "віддалено, а ви цього не обирали",
+    "fit_reason_remote_country_outside": "віддалено поза вашими країнами",
+    "fit_reason_remote_country_unknown": "віддалено, країна неясна (перевірте)",
+    "fit_reason_onsite_not_wanted": "робота в офісі, а ви цього не обирали",
+    "fit_reason_city_ok": "у ваших містах",
+    "fit_reason_city_outside": "поза вашими містами",
+    "fit_reason_city_unknown": "місто не вказано (перевірте)",
+    "fit_reason_unknown_city_ok": "у ваших містах",
+    "fit_reason_unknown_city_outside": "поза вашими містами (перевірте)",
+    "fit_reason_unknown_no_city": "формат роботи й місто неясні (перевірте)",
+    "fit_reason_facts_missing": "формат роботи не визначено (перевірте)",
+    "fit_language_line": "🗣 {items}",
+    "fit_language_item": "{name}: потрібно {need} · у вас {have} ({verdict})",
+    "fit_language_item_no_level": "{name}: потрібна, рівень не вказано · у вас {have} ({verdict})",
+    "fit_verdict_ok": "підходить",
+    "fit_verdict_stretch": "на межі",
+    "fit_verdict_gap": "не вистачає",
+    "fit_have_none": "—",
 }
 
 _EN: Dict[str, str] = {
@@ -135,7 +160,7 @@ _EN: Dict[str, str] = {
         "⭐️ <b>Score: {score} / 10</b>\n\n"
         "💼 <b>Title:</b> {title}\n"
         "🏢 <b>Company:</b> {company}\n"
-        "📍 <b>Location:</b> {location}{salary_line}{languages_line}\n\n"
+        "📍 <b>Location:</b> {location}{salary_line}{languages_line}{fit_lines}\n\n"
         "💡 <b>About the job:</b>\n{summary}\n\n"
         "🎯 <b>Why it is a WOW:</b>\n{reasoning}"
     ),
@@ -151,7 +176,7 @@ _EN: Dict[str, str] = {
     "digest_footer": "\n<i>All positions are saved in the database. Have a productive day!</i>",
     "digest_item": (
         "{idx}. ⭐️ <b>{score}/10</b> — <b>{title}</b>\n"
-        "   🏢 {company} | 📍 {location}\n"
+        "   🏢 {company} | 📍 {location}{fit_lines}\n"
         "   💡 {summary}\n"
         "   🔗 <a href=\"{url}\">View job</a>\n\n"
     ),
@@ -224,6 +249,31 @@ _EN: Dict[str, str] = {
     ),
     "health_period_since": "Since {since}",
     "health_period_day": "Last 24 h",
+    # Fit lines under an alert or digest item (only for jobs with stored facts; see ``templates``).
+    "fit_location_line": "📍 {mode}{place} — {verdict}",
+    "work_mode_remote": "Remote",
+    "work_mode_hybrid": "Hybrid",
+    "work_mode_onsite": "On-site",
+    "work_mode_unknown": "Work mode not stated",
+    "fit_reason_remote_ok": "remote in your countries",
+    "fit_reason_remote_not_wanted": "remote, which you did not choose",
+    "fit_reason_remote_country_outside": "remote outside your countries",
+    "fit_reason_remote_country_unknown": "remote, country unclear (check)",
+    "fit_reason_onsite_not_wanted": "office work, which you did not choose",
+    "fit_reason_city_ok": "in your cities",
+    "fit_reason_city_outside": "outside your cities",
+    "fit_reason_city_unknown": "city not stated (check)",
+    "fit_reason_unknown_city_ok": "in your cities",
+    "fit_reason_unknown_city_outside": "outside your cities (check)",
+    "fit_reason_unknown_no_city": "work mode and city unclear (check)",
+    "fit_reason_facts_missing": "work mode not reported (check)",
+    "fit_language_line": "🗣 {items}",
+    "fit_language_item": "{name} {need} required · you {have} ({verdict})",
+    "fit_language_item_no_level": "{name} required, level not stated · you {have} ({verdict})",
+    "fit_verdict_ok": "ok",
+    "fit_verdict_stretch": "stretch",
+    "fit_verdict_gap": "gap",
+    "fit_have_none": "—",
 }
 
 TABLES: Dict[str, Dict[str, str]] = {"en": _EN, "uk": _UK}
@@ -236,13 +286,14 @@ REQUIRED_PLACEHOLDERS: Dict[str, FrozenSet[str]] = {
     "wow_reasoning_missing": frozenset(),
     "wow_languages_line": frozenset({"languages"}),
     "wow_body": frozenset(
-        {"score", "title", "company", "location", "salary_line", "languages_line", "summary", "reasoning"}
+        {"score", "title", "company", "location", "salary_line", "languages_line", "fit_lines", "summary",
+         "reasoning"}
     ),
     "wow_button": frozenset(),
     "update_notice": frozenset({"latest", "installed"}),
     "digest_header": frozenset({"date", "count"}),
     "digest_footer": frozenset(),
-    "digest_item": frozenset({"idx", "score", "title", "company", "location", "summary", "url"}),
+    "digest_item": frozenset({"idx", "score", "title", "company", "location", "fit_lines", "summary", "url"}),
     "digest_part_header": frozenset({"part"}),
     "test_telegram": frozenset(),
     "quiet_header": frozenset({"date", "threshold", "period"}),
@@ -281,6 +332,41 @@ REQUIRED_PLACEHOLDERS: Dict[str, FrozenSet[str]] = {
     "health_line": frozenset({"period", "searches", "failed", "new", "dropped", "scored"}),
     "health_period_since": frozenset({"since"}),
     "health_period_day": frozenset(),
+    "fit_location_line": frozenset({"mode", "place", "verdict"}),
+    "work_mode_remote": frozenset(),
+    "work_mode_hybrid": frozenset(),
+    "work_mode_onsite": frozenset(),
+    "work_mode_unknown": frozenset(),
+    "fit_reason_remote_ok": frozenset(),
+    "fit_reason_remote_not_wanted": frozenset(),
+    "fit_reason_remote_country_outside": frozenset(),
+    "fit_reason_remote_country_unknown": frozenset(),
+    "fit_reason_onsite_not_wanted": frozenset(),
+    "fit_reason_city_ok": frozenset(),
+    "fit_reason_city_outside": frozenset(),
+    "fit_reason_city_unknown": frozenset(),
+    "fit_reason_unknown_city_ok": frozenset(),
+    "fit_reason_unknown_city_outside": frozenset(),
+    "fit_reason_unknown_no_city": frozenset(),
+    "fit_reason_facts_missing": frozenset(),
+    "fit_language_line": frozenset({"items"}),
+    "fit_language_item": frozenset({"name", "need", "have", "verdict"}),
+    "fit_language_item_no_level": frozenset({"name", "have", "verdict"}),
+    "fit_verdict_ok": frozenset(),
+    "fit_verdict_stretch": frozenset(),
+    "fit_verdict_gap": frozenset(),
+    "fit_have_none": frozenset(),
+}
+
+# Ukrainian names of the languages in ``src.evaluator.rubric.LANGUAGE_NAMES`` (same codes; a test keeps them in
+# step), for the language fit line of the ``uk`` table.
+UK_LANGUAGE_NAMES: Dict[str, str] = {
+    "en": "Англійська", "uk": "Українська", "pl": "Польська", "de": "Німецька", "fr": "Французька",
+    "es": "Іспанська", "it": "Італійська", "pt": "Португальська", "nl": "Нідерландська", "cs": "Чеська",
+    "sk": "Словацька", "ro": "Румунська", "bg": "Болгарська", "hu": "Угорська", "sv": "Шведська",
+    "da": "Данська", "no": "Норвезька", "fi": "Фінська", "tr": "Турецька", "ru": "Російська", "el": "Грецька",
+    "lt": "Литовська", "lv": "Латиська", "et": "Естонська", "hr": "Хорватська", "sr": "Сербська",
+    "sl": "Словенська",
 }
 
 
@@ -293,3 +379,14 @@ def table_language(output_language: Optional[str]) -> str:
 
 def t(key: str, output_language: Optional[str], **values: str) -> str:
     return TABLES[table_language(output_language)][key].format(**values)
+
+
+def language_name(code: str, output_language: Optional[str]) -> str:
+    """The name of a language code in the table language (English names from the rubric's table); an unknown
+    code is shown upper-cased. Not escaped."""
+    if table_language(output_language) == "uk":
+        names = UK_LANGUAGE_NAMES
+    else:
+        # Imported here: the evaluator package is heavy, and the tables must stay importable on their own.
+        from src.evaluator.rubric import LANGUAGE_NAMES as names
+    return names.get(code, code.upper())

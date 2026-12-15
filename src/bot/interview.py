@@ -25,6 +25,7 @@ from src.bot.cv import MAX_CV_CHARS
 from src.bot.privacy import mask_all
 from src.bot.translator import Proposal, Translator, _clean
 from src.evaluator.errors import StopRequested
+from src.profile.preferences import format_candidate_languages, languages_in_text
 from src.profile.snapshot import ProfileSnapshot
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,8 @@ CONFIRM_CHECKS: Dict[str, str] = {
     "bonus": "Is that everything of yours a posting could value?",
 }
 CONFIRM_TEMPLATE = "{label}: I noted “{noted}”.\n{check} Send ok if it is right, or correct or complete it."
+# The languages confirm step also shows the levels read from the notes (when any), between the two lines.
+LEVELS_READ_LINE = "I read the levels as: {levels}."
 
 FOLLOWUP_MAX_CHARS = 300
 MAX_SLOT_FACTS_CHARS = 2000
@@ -273,7 +276,12 @@ def question_for(state: InterviewState, slot: str) -> str:
         raise ValueError(f"unknown slot '{slot[:20]}'")
     notes = state.notes.get(slot, "")
     if state.status.get(slot) == "noted" and notes.strip():
-        return CONFIRM_TEMPLATE.format(label=CONFIRM_LABELS[slot], noted=_preview(notes), check=CONFIRM_CHECKS[slot])
+        text = CONFIRM_TEMPLATE.format(label=CONFIRM_LABELS[slot], noted=_preview(notes), check=CONFIRM_CHECKS[slot])
+        read = languages_in_text(notes) if slot == "languages" else ()
+        if read:  # the preview is one line, so the first newline is the template's
+            levels = LEVELS_READ_LINE.format(levels=format_candidate_languages(read, names=True))
+            text = text.replace("\n", f"\n{levels}\n", 1)
+        return text
     return QUESTIONS[slot]
 
 
@@ -585,9 +593,10 @@ FACTS_HEADER = (
     "Interview answers, one section per topic. 'Noted:' is what the user's answer to another topic or their CV "
     "said about this topic, shown to the user to check; 'Answer:' is what the user wrote for this topic and wins "
     "where the two differ. Where each topic goes: roles become roles with synonyms; markets become markets with "
-    "their remote preference; languages (with the level in each) go into the persona and decide the languages of "
-    "the synonyms, they never set the output language; level is the target level; avoid becomes dealbreakers and "
-    "block rules; bonus becomes bonus_criteria."
+    "their remote preference, plus set_work_locations (cities for hybrid or on-site work, countries for remote "
+    "work, unknown_mode check); languages become set_candidate_languages (levels per the operation list's table) "
+    "and decide the languages of the synonyms, never persona or dealbreaker text, and they never set the output "
+    "language; level is the target level; avoid becomes dealbreakers and block rules; bonus becomes bonus_criteria."
 )
 
 

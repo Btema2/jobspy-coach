@@ -237,6 +237,8 @@ def compile_profile(
             wow_threshold=f.wow_threshold,
             digest_threshold=f.digest_threshold,
             remote_only=any(m.enabled and m.remote_only for m in snapshot.markets),
+            code_decides_location=f.work_locations.is_set,
+            code_decides_languages=bool(f.candidate_languages),
         )
     )
     bonus_enabled = bool(f.bonus_criteria.strip())
@@ -252,6 +254,8 @@ def compile_profile(
         core_cap=core_cap,
         rules=rules,
         remote_filter_query_ids=remote_filter_ids,
+        candidate_languages=f.candidate_languages,
+        work_locations=f.work_locations,
     )
     return CompiledProfile(
         version=snapshot.version,

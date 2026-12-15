@@ -34,21 +34,21 @@ def test_full_pipeline_end_to_end(tmp_path, monkeypatch):
 
     raw_jobs = [
         JobPosting(
-            dedup_hash=compute_dedup_hash("City Pool", "Swimming Coach", "Warsaw"),
+            dedup_hash=compute_dedup_hash("City Pool", "Swimming Coach", "Lisbon"),
             site="indeed",
             job_url="https://indeed.com/pool",
             title="Swimming Coach",
             company="City Pool",
-            location="Warsaw",
+            location="Lisbon",
             description="Teach swimming techniques to children and adults at city pool." * 5,
         ),
         JobPosting(
-            dedup_hash=compute_dedup_hash("HR Agency", "Recruiter & Coach", "Warsaw"),
+            dedup_hash=compute_dedup_hash("HR Agency", "Recruiter & Coach", "Lisbon"),
             site="glassdoor",
             job_url="https://glassdoor.com/hr",
             title="Recruiter & Coach",
             company="HR Agency",
-            location="Warsaw",
+            location="Lisbon",
             description="Recruitment specialist with some coaching of junior sourcers." * 5,
         ),
         JobPosting(
@@ -189,7 +189,7 @@ def test_full_pipeline_end_to_end(tmp_path, monkeypatch):
     assert stats["pending_digest"] == 1    # Career Coach (score 7.5 >= 6.0)
 
     # Verify pre-filter rejection reasons stored in DB
-    swimming_job = db.get_job_by_hash(compute_dedup_hash("City Pool", "Swimming Coach", "Warsaw"))
+    swimming_job = db.get_job_by_hash(compute_dedup_hash("City Pool", "Swimming Coach", "Lisbon"))
     assert swimming_job is not None
     assert swimming_job.pre_filtered is True
     assert "EXCLUDED_TITLE_REGEX" in swimming_job.pre_filter_reason
@@ -202,7 +202,7 @@ def test_full_pipeline_end_to_end(tmp_path, monkeypatch):
     assert stub_job.notification_status == "dismissed"
 
     # Verify Recruiter job (score 5.0 < 6.0 threshold, not wow) was immediately dismissed
-    recruiter_job = db.get_job_by_hash(compute_dedup_hash("HR Agency", "Recruiter & Coach", "Warsaw"))
+    recruiter_job = db.get_job_by_hash(compute_dedup_hash("HR Agency", "Recruiter & Coach", "Lisbon"))
     assert recruiter_job is not None
     assert recruiter_job.eval_status == "evaluated"
     assert recruiter_job.eval_score == 5.0
@@ -219,12 +219,12 @@ def test_full_pipeline_end_to_end(tmp_path, monkeypatch):
 
     # Simulate a stale pending job in the database (>7 days old)
     stale_job = JobPosting(
-        dedup_hash=compute_dedup_hash("Old Corp", "Leadership Mentor", "Warsaw"),
+        dedup_hash=compute_dedup_hash("Old Corp", "Leadership Mentor", "Lisbon"),
         site="indeed",
         job_url="https://indeed.com/stale-mentor",
         title="Leadership Mentor",
         company="Old Corp",
-        location="Warsaw",
+        location="Lisbon",
         description="Mentoring senior tech leads in communication and organizational growth." * 5,
         eval_status="evaluated",
         eval_score=7.5,
@@ -340,12 +340,12 @@ def test_e2e_evaluator_retry_and_recovery(tmp_path):
 
     mock_scraper = MagicMock()
     job = JobPosting(
-        dedup_hash=compute_dedup_hash("Resilient Corp", "Executive Leadership Coach", "Warsaw"),
+        dedup_hash=compute_dedup_hash("Resilient Corp", "Executive Leadership Coach", "Lisbon"),
         site="indeed",
         job_url="https://indeed.com/resilient",
         title="Executive Leadership Coach",
         company="Resilient Corp",
-        location="Warsaw",
+        location="Lisbon",
         description="Senior executive coach for cross-functional leadership and enterprise transformation. " * 5,
     )
     mock_scraper.scrape_board.return_value = [job]
@@ -381,7 +381,7 @@ def test_e2e_evaluator_retry_and_recovery(tmp_path):
         SearchQuery(
             query_id="Q-RETRY",
             search_term="Coach",
-            location="Warsaw",
+            location="Lisbon",
             site_names=["indeed"],
         )
     ]

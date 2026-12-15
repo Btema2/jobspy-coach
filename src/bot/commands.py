@@ -20,6 +20,17 @@ from src.bot.countries import CountryMatch, resolve_country
 from src.bot.render import PAGE_SIZE, chunk_html, esc, paginate, render_apply
 from src.bot.updates import OutgoingMessage, Update
 from src.config import Settings
+from src.evaluator.scoring import (
+    CAUSE_DEALBREAKER,
+    CAUSE_LANGUAGE,
+    CAUSE_LOCATION,
+    CAUSE_TITLE,
+    LOCATION_REASONS,
+    fit_place,
+    stored_reject_cause,
+)
+from src.filters.rules import CompiledRule, match_title
+from src.i18n import t
 from src.profile.backtest import backtest_snapshots, render_backtest
 from src.profile.compiler import compile_profile
 from src.profile.errors import (
@@ -43,10 +54,18 @@ from src.profile.ops import (
     restore,
     undo,
 )
+from src.profile.preferences import (
+    PreferenceError,
+    format_candidate_languages,
+    format_work_locations,
+    parse_candidate_languages,
+    parse_work_locations,
+)
 from src.profile.requeue import rebucket_evaluated, requeue_prefiltered
-from src.profile.snapshot import Market, ProfileSnapshot, Role, RoleTerm, Rule
+from src.profile.snapshot import Market, ProfileSnapshot, Role, RoleTerm, Rule, WorkLocations
 from src.profile.store import ProfileStore
-from src.storage.db import Database
+from src.storage.db import STALE_PENDING_DAYS, Database, DroppedJob
+from src.storage.models import JobPosting
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +82,30 @@ LISTED_ROLE_NAMES = 5
 MAX_ERROR_LINES = 8
 FIELD_CLIP = 100
 
+# The Re-score offer after a change of languages or work locations (commands and confirmed chat proposals).
+RESCORE_CALLBACK = "rq:thresholds"
+RESCORE_BUTTON = "Re-score"
+RESCORE_OFFER = f"Re-score the jobs of the last {STALE_PENDING_DAYS} days with this setting? No AI calls."
+
+PREFERENCE_NOT_SET = "not set: the model judges this from the persona and dealbreakers"
+LANGUAGES_USAGE = "Usage: /languages en C1, de B1, es native (levels A1-C2 or native; none clears)."
+LOCATIONS_USAGE = (
+    "Usage: /locations hybrid: Lisbon, Porto; remote: Portugal; unknown: check. Hybrid lists the cities for "
+    "hybrid or on-site work, remote the countries (or any), unknown says what happens when a posting does not "
+    "make it clear (check or reject). A part you leave out stays as it is; none clears everything."
+)
+
+REJECTED_DAYS = 7
+REJECTED_EXAMPLES = 5
+REJECTED_LIMIT = 500  # rows read per query (evaluated rejects, pre-filtered titles)
+REJECTED_HINT = "Too strict? See /locations, /languages, /exclusions, or describe the change in a message."
+_REJECT_GROUPS = (
+    (CAUSE_LOCATION, "Location"),
+    (CAUSE_LANGUAGE, "Language"),
+    (CAUSE_DEALBREAKER, "Dealbreaker (model)"),
+    (CAUSE_TITLE, "Title rule"),
+)
+
 # (name, English description) in the order of the spec's command table; also the setMyCommands menu.
 COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("help", "List the commands"),
@@ -72,11 +115,14 @@ COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("exclusions", "List the exclusion rules"),
     ("preview", "Show the searches the profile runs"),
     ("dropped", "Show the last pre-filtered vacancies"),
+    ("rejected", "Show the hard rejects of the last 7 days by cause"),
     ("add_role", "Add a role: /add_role name = synonym, synonym"),
     ("remove_role", "Remove a role: /remove_role name"),
     ("add_market", "Add a market: /add_market country [remote] [remote_only]"),
     ("exclude", "Exclude a title term: /exclude term [prefix]"),
     ("threshold", "Set a threshold: /threshold wow|digest number"),
+    ("languages", "Your language levels: /languages en C1, de B1"),
+    ("locations", "Where you work: /locations hybrid: city; remote: country"),
     ("pause", "Pause scraping"),
     ("resume", "Resume scraping and start a cycle"),
     ("run_now", "Start a scrape cycle now"),
@@ -98,7 +144,7 @@ COMMANDS: Tuple[Tuple[str, str], ...] = (
 MUTATING_COMMANDS = frozenset({
     "/add_role", "/remove_role", "/add_market", "/exclude", "/threshold", "/pause", "/resume", "/run_now",
     "/undo", "/restore", "/requeue", "/setup", "/test", "/ok", "/cancel", "/digest",
-    "/invite", "/remove_member",
+    "/invite", "/remove_member", "/languages", "/locations",
 })
 
 _KIND_ORDER = ("block", "soft", "seniority", "rescue")  # RULE_KINDS is a set: keep the listing stable
@@ -192,6 +238,36 @@ def _not_applied(messages: Sequence[str]) -> str:
 not_applied = _not_applied
 
 
+def rescore_offer(text: str) -> OutgoingMessage:
+    """``text`` (already HTML) followed by the Re-score offer line and its button (``rq:thresholds``)."""
+    markup = {"inline_keyboard": [[{"text": RESCORE_BUTTON, "callback_data": RESCORE_CALLBACK}]]}
+    return OutgoingMessage(text + "\n" + esc(RESCORE_OFFER), markup)
+
+
+def preferences_changed(result: ApplyResult) -> bool:
+    """A change of the candidate languages or the work locations (worth a re-score of recent jobs)."""
+    if result.new is None:
+        return False
+    old = result.old.fields if result.old is not None else None
+    new = result.new.fields
+    if old is None:
+        return bool(new.candidate_languages) or new.work_locations != WorkLocations()
+    return old.candidate_languages != new.candidate_languages or old.work_locations != new.work_locations
+
+
+def languages_value(snapshot: Optional[ProfileSnapshot]) -> str:
+    langs = snapshot.fields.candidate_languages if snapshot is not None else ()
+    return format_candidate_languages(langs, names=True) if langs else PREFERENCE_NOT_SET
+
+
+def locations_value(snapshot: Optional[ProfileSnapshot]) -> str:
+    wl = snapshot.fields.work_locations if snapshot is not None else WorkLocations()
+    if wl.is_set:
+        return format_work_locations(wl, display=True)
+    default = WorkLocations().unknown_mode
+    return PREFERENCE_NOT_SET + ("" if wl.unknown_mode == default else f"; unknown: {wl.unknown_mode}")
+
+
 class CommandRouter:
     def __init__(self, ctx: BotContext, *, client: TelegramBotClient):
         self._ctx = ctx
@@ -210,10 +286,12 @@ class CommandRouter:
             ("pause", self._pause), ("resume", self._resume), ("run_now", self._run_now),
             ("digest", self._digest),
             ("undo", self._undo), ("history", self._history), ("restore", self._restore),
-            ("requeue", self._requeue),
+            ("requeue", self._requeue), ("rejected", self._rejected),
+            ("languages", self._languages), ("locations", self._locations),
             ("invite", self._invite), ("members", self._members), ("remove_member", self._remove_member),
         ):
             self.register(name, handler)
+        self.register_callback("rq:", self._rescore_button)
         self._register_features()
 
     def _register_features(self) -> None:
@@ -344,6 +422,10 @@ class CommandRouter:
             f"Thresholds: WOW {f.wow_threshold:g}, digest {f.digest_threshold:g}",
             f"Output language: {esc(f.output_language or '(unset)')}",
             f"Target level: {esc(f.target_level or '(unset)')}",
+            "Languages: " + esc(format_candidate_languages(f.candidate_languages, names=True)
+                                if f.candidate_languages else "(unset)"),
+            "Locations: " + esc(format_work_locations(f.work_locations, display=True)
+                                if f.work_locations.is_set else "(unset)"),
             f"{role_line}, markets: {len(snapshot.markets)}, pinned queries: {len(snapshot.pinned_queries)}, "
             f"user rules: {user_rules}",
             f"Persona: {len(f.persona)} characters",
@@ -438,6 +520,54 @@ class CommandRouter:
             for j in jobs
         ))
 
+    def _rejected(self, update: Update) -> List[OutgoingMessage]:
+        """The hard rejects of the last 7 days grouped by cause, each with its total and a few examples."""
+        rejects = self._db.get_recent_rejects(REJECTED_DAYS, REJECTED_LIMIT)
+        dropped = self._db.get_recent_prefiltered(REJECTED_LIMIT, days=REJECTED_DAYS)
+        rules = self._title_rules()
+        groups: Dict[str, List[Tuple[str, str, str]]] = {cause: [] for cause, _ in _REJECT_GROUPS}
+        counts: Dict[str, int] = {cause: 0 for cause, _ in _REJECT_GROUPS}
+
+        def add(cause: str, title: str, company: str, explain: Callable[[], str]) -> None:
+            counts[cause] += 1
+            if len(groups[cause]) < REJECTED_EXAMPLES:
+                groups[cause].append((title, company, explain()))
+
+        for job in rejects:
+            cause = stored_reject_cause(job)
+            if cause in groups:
+                add(cause, job.title, job.company, lambda job=job, cause=cause: _reject_reason(job, cause, rules))
+        for row in dropped:
+            if row.rule_key:
+                add(CAUSE_TITLE, row.title, row.company, lambda row=row: _dropped_reason(row))
+        if not any(counts.values()):
+            return _reply(f"No hard rejects in the last {REJECTED_DAYS} days.")
+        lines: List[str] = []
+        for cause, name in _REJECT_GROUPS:
+            if not counts[cause]:
+                continue
+            lines.append(f"<b>{name}</b> ({counts[cause]}):")
+            lines.extend(
+                f"  - {esc(_clip(title or '(no title)', 60))} — {esc(_clip(company or '-', 40))}: "
+                f"{esc(_clip(reason, 80))}"
+                for title, company, reason in groups[cause]
+            )
+        if len(rejects) >= REJECTED_LIMIT or len(dropped) >= REJECTED_LIMIT:
+            lines.append(f"Only the newest {REJECTED_LIMIT} of each kind were counted.")
+        lines.append(REJECTED_HINT)
+        return _reply("\n".join(lines))
+
+    def _title_rules(self) -> Tuple[CompiledRule, ...]:
+        """The current title rules (to name the rule behind an evaluated title reject); none when the profile
+        is missing or cannot be compiled."""
+        snapshot = self._snapshot()
+        if snapshot is None:
+            return ()
+        try:
+            return tuple(self._compiled(snapshot).scoring.rules or ())
+        except ProfileCompileError:
+            return ()
+
     # --- change commands ----------------------------------------------------------------
 
     def _add_role(self, update: Update) -> List[OutgoingMessage]:
@@ -527,6 +657,34 @@ class CommandRouter:
             return usage
         which = parts[0].lower()
         return self._applied(self._apply([SetField(f"{which}_threshold", value)], f"{which} threshold {value:g}"))
+
+    def _languages(self, update: Update) -> List[OutgoingMessage]:
+        snapshot = self._snapshot()
+        if not update.args.strip():
+            return _reply(f"Languages: {esc(languages_value(snapshot))}\n{esc(LANGUAGES_USAGE)}")
+        try:
+            parsed = parse_candidate_languages(update.args)
+        except PreferenceError as exc:
+            return _reply(_not_applied([str(exc)]))
+        current = snapshot.fields.candidate_languages if snapshot is not None else ()
+        if parsed == current:
+            return _reply("No change.")
+        result = self._apply([SetField("candidate_languages", parsed)], "set languages")
+        return [rescore_offer(render_apply(result))]
+
+    def _locations(self, update: Update) -> List[OutgoingMessage]:
+        snapshot = self._snapshot()
+        if not update.args.strip():
+            return _reply(f"Locations: {esc(locations_value(snapshot))}\n{esc(LOCATIONS_USAGE)}")
+        current = snapshot.fields.work_locations if snapshot is not None else WorkLocations()
+        try:
+            parsed = parse_work_locations(update.args, current)
+        except PreferenceError as exc:
+            return _reply(_not_applied([str(exc)]))
+        if parsed == current:
+            return _reply("No change.")
+        result = self._apply([SetField("work_locations", parsed)], "set locations")
+        return [rescore_offer(render_apply(result))]
 
     def _pause(self, update: Update) -> List[OutgoingMessage]:
         snapshot = self._snapshot()
@@ -699,7 +857,16 @@ class CommandRouter:
         argument = update.args.strip().lower()
         if argument not in ("", "thresholds"):
             return _reply("Usage: /requeue [thresholds]")
-        busy = _reply("A cycle is running; send /requeue when it has finished.")
+        return self._guarded_requeue(argument, "A cycle is running; send /requeue when it has finished.")
+
+    def _rescore_button(self, update: Update) -> List[OutgoingMessage]:
+        """The Re-score button: exactly ``/requeue thresholds`` (same guard, same result line)."""
+        if update.text != RESCORE_CALLBACK:
+            return _reply("This button is no longer active.")
+        return self._guarded_requeue("thresholds", "A cycle is running; press Re-score again when it has finished.")
+
+    def _guarded_requeue(self, argument: str, busy_text: str) -> List[OutgoingMessage]:
+        busy = _reply(busy_text)
         guard = self._ctx.cycle_guard
         if guard is None:  # no daemon behind the router (tests): the best available check
             if self._ctx.is_cycle_running():
@@ -718,7 +885,9 @@ class CommandRouter:
             head = (
                 f"checked: {rebucket.checked}, changed: {rebucket.changed}, "
                 f"skipped (missing stored fields): {rebucket.skipped_missing}, to digest: {rebucket.to_digest}, "
-                f"to dismissed: {rebucket.to_dismissed}, too old: {rebucket.too_old}"
+                f"to dismissed: {rebucket.to_dismissed}, too old: {rebucket.too_old}, "
+                f"no facts (location/language not re-decided): {rebucket.no_facts}, "
+                f"explanations updated: {rebucket.details_updated}"
             )
             samples = rebucket.samples
         else:
@@ -730,3 +899,46 @@ class CommandRouter:
             samples = revived.samples
         lines = [esc(head)] + [f"  - {esc(_clip(title))}" for title in samples]
         return _reply("\n".join(lines))
+
+
+# --- /rejected explanations ---------------------------------------------------------------------------------
+
+
+def _location_reason(job: JobPosting) -> str:
+    """``On-site · Munich, outside your cities`` (English table, as every bot reply)."""
+    reason = job.eval_location_reason
+    if reason not in LOCATION_REASONS:
+        return "location"
+    mode = job.eval_work_mode if job.eval_work_mode in ("remote", "hybrid", "onsite") else "unknown"
+    place = fit_place(job)  # the place the decision read
+    return f"{t(f'work_mode_{mode}', 'en')}{' · ' + place if place else ''}, {t(f'fit_reason_{reason}', 'en')}"
+
+
+def _language_reason(job: JobPosting) -> str:
+    """The failing checks: ``DE C1, you B1; FR required, you —``."""
+    checks = job.eval_language_checks if isinstance(job.eval_language_checks, list) else []
+    parts = []
+    for check in checks:
+        if not isinstance(check, dict) or check.get("verdict") == "ok":
+            continue
+        code = str(check.get("code") or "?").upper()
+        need, have = check.get("need"), check.get("have")
+        parts.append(f"{code} {need or 'required'}, you {have or '—'}")
+    return "; ".join(parts) or "language"
+
+
+def _reject_reason(job: JobPosting, cause: str, rules: Sequence[CompiledRule]) -> str:
+    if cause == CAUSE_LOCATION:
+        return _location_reason(job)
+    if cause == CAUSE_LANGUAGE:
+        return _language_reason(job)
+    if cause == CAUSE_DEALBREAKER:
+        cons = [c for c in (job.eval_cons or []) if isinstance(c, str) and c.strip()]
+        return cons[0] if cons else (job.eval_reasoning or "no reason stored")
+    hit = match_title(job.title, rules) if rules else None
+    return hit.reason if hit is not None else "a title rule"
+
+
+def _dropped_reason(row: DroppedJob) -> str:
+    return row.reason or row.rule_key or "a title rule"
+

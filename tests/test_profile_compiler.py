@@ -399,3 +399,53 @@ def test_parse_expanded_query_id_roundtrip():
     }
     assert parse("Q-EU-REM") is None
     assert parse("role=r") is None
+
+
+# --- structured preferences: fact mode ---------------------------------------------------------------
+
+from src.profile.snapshot import CandidateLanguage, WorkLocations  # noqa: E402
+
+
+def _with_preferences(languages=(), locations=WorkLocations()):
+    return ProfileSnapshot(ProfileFields(
+        persona="<PERSONA>", core_role_definition="<CORE>", candidate_languages=languages, work_locations=locations,
+    ))
+
+
+def test_empty_preferences_keep_the_prompt_and_extract_no_facts():
+    compiled = compile_profile(_with_preferences())
+    assert "Extract three facts" not in compiled.system_prompt
+    assert compiled.scoring.extracts_facts is False
+    assert compiled.scoring.candidate_languages == () and compiled.scoring.work_locations == WorkLocations()
+    only_mode = compile_profile(_with_preferences(locations=WorkLocations(unknown_mode="reject")))
+    assert only_mode.system_prompt == compiled.system_prompt
+
+
+def test_work_locations_turn_on_location_fact_mode():
+    locations = WorkLocations(("Lisbon", "Porto"), ("portugal",), "reject")
+    compiled = compile_profile(_with_preferences(locations=locations))
+    prompt = compiled.system_prompt
+    assert "Extract three facts" in prompt
+    assert "work location (work mode, city, country) fits the candidate" in prompt
+    assert "language levels meet" not in prompt
+    assert compiled.scoring.work_locations == locations
+    assert compiled.scoring.candidate_languages == ()
+    assert compiled.scoring.extracts_facts is True
+    assert compiled.scoring.system_prompt == prompt
+
+
+def test_candidate_languages_turn_on_language_fact_mode():
+    languages = (CandidateLanguage("en", "C1"), CandidateLanguage("de", "B1"))
+    compiled = compile_profile(_with_preferences(languages=languages))
+    prompt = compiled.system_prompt
+    assert "language levels meet the posting's requirements" in prompt
+    assert "work location (work mode, city, country) fits" not in prompt
+    assert compiled.scoring.candidate_languages == languages
+    assert compiled.scoring.extracts_facts is True
+
+
+def test_both_preferences():
+    compiled = compile_profile(_with_preferences(
+        languages=(CandidateLanguage("es", "native"),), locations=WorkLocations(remote_countries=("any",)),
+    ))
+    assert "fits the candidate and whether the candidate's language levels" in compiled.system_prompt

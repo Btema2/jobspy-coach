@@ -29,6 +29,7 @@ from src.profile.errors import (
 )
 from src.profile.importer import DEFAULT_EXPORT_PATH, auto_import, export_profile, load_profile_yaml
 from src.profile.ops import ReplaceProfile, apply_changes
+from src.profile.preferences import format_candidate_languages, format_work_locations
 from src.profile.requeue import rebucket_evaluated, requeue_prefiltered
 from src.profile.store import ProfileStore
 from src.scheduler.daemon import DaemonService
@@ -279,6 +280,11 @@ def profile_preview() -> None:
         markup=False,
     )
     console.print(f"Paused: {'yes' if compiled.paused else 'no'}", markup=False)
+    fields = snapshot.fields
+    languages = format_candidate_languages(fields.candidate_languages, names=True) if fields.candidate_languages else None
+    locations = format_work_locations(fields.work_locations, display=True) if fields.work_locations.is_set else None
+    console.print(f"Languages: {languages or '(unset)'}", markup=False, highlight=False, soft_wrap=True)
+    console.print(f"Locations: {locations or '(unset)'}", markup=False, highlight=False, soft_wrap=True)
     for warning in compiled.warnings:
         console.print(f"Warning: {warning}", style="yellow", markup=False, highlight=False)
 
@@ -379,7 +385,9 @@ def requeue(
         console.print(
             f"{prefix}checked: {rebucket.checked}, changed: {rebucket.changed}, "
             f"skipped (missing stored fields): {rebucket.skipped_missing}, to digest: {rebucket.to_digest}, "
-            f"to dismissed: {rebucket.to_dismissed}, too old: {rebucket.too_old}",
+            f"to dismissed: {rebucket.to_dismissed}, too old: {rebucket.too_old}, "
+            f"no facts (location/language not re-decided): {rebucket.no_facts}, "
+            f"explanations updated: {rebucket.details_updated}",
             markup=False,
             soft_wrap=True,
         )

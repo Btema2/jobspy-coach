@@ -67,6 +67,9 @@ EXAMPLES: List[Dict[str, Any]] = [
     {"op": "set_output_language", "code": "en"},
     {"op": "set_enabled", "item": "role", "name": "<ROLE>", "enabled": False},
     {"op": "set_paused", "paused": True},
+    {"op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "de", "level": "B1"}]},
+    {"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon"], "remote_countries": ["Portugal"],
+     "unknown_mode": "check"},
 ]
 
 
@@ -95,7 +98,7 @@ def test_schema_accepts_each_operation():
         parsed = TranslatorReply.model_validate(reply(example))
         assert parsed.kind == "proposal" and len(parsed.operations) == 1
         names.add(example["op"])
-    assert names == set(tr.OPERATION_NAMES) and len(names) == 16
+    assert names == set(tr.OPERATION_NAMES) and len(names) == 18
     all_at_once = TranslatorReply.model_validate(reply(*EXAMPLES))
     assert len(all_at_once.operations) == len(EXAMPLES)
 
@@ -736,3 +739,210 @@ def test_translate_passes_kind_to_the_llm():
     Translator(Spy()).translate(["x"], snapshot(), mode="chat", request_id="r1")
     Translator(Spy()).translate(["x"], snapshot(), mode="chat", kind="draft", request_id="r2")
     assert seen == ["chat", "draft"]
+
+
+# --- structured preferences: set_candidate_languages, set_work_locations ------------------------------
+
+from src.profile.snapshot import CandidateLanguage, WorkLocations  # noqa: E402
+
+
+def test_candidate_languages_schema_normalises_and_refuses():
+    op = TranslatorReply.model_validate(reply({
+        "op": "set_candidate_languages",
+        "languages": [{"code": " EN ", "level": "c1"}, {"code": "de", "level": "b2"}, {"code": "es", "level": "Native"}],
+    })).operations[0]
+    assert [(lang.code, lang.level) for lang in op.languages] == [("en", "C1"), ("de", "B2"), ("es", "native")]
+    assert TranslatorReply.model_validate(reply({"op": "set_candidate_languages", "languages": []}))
+    for bad in (
+        {"languages": [{"code": "eng", "level": "C1"}]},
+        {"languages": [{"code": "e1", "level": "C1"}]},
+        {"languages": [{"code": "en", "level": "fluent"}]},
+        {"languages": [{"code": "en", "level": "C3"}]},
+        {"languages": [{"code": "en", "level": None}]},
+        {"languages": [{"code": "en", "level": "C1", "note": "x"}]},
+        {"languages": [{"code": "en", "level": "C1"}], "extra": 1},
+        {"languages": [{"code": f"{chr(97 + n // 26)}{chr(97 + n % 26)}", "level": "B1"} for n in range(41)]},
+        {},
+    ):
+        with pytest.raises(ValidationError):
+            TranslatorReply.model_validate(reply({"op": "set_candidate_languages", **bad}))
+
+
+def test_work_locations_schema_refuses_bad_shapes():
+    base = {"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon"], "remote_countries": []}
+    op = TranslatorReply.model_validate(reply(base)).operations[0]
+    assert op.unknown_mode == "check"
+    for bad in (
+        {"unknown_mode": "maybe"},
+        {"hybrid_onsite_cities": ["x" * 81]},
+        {"hybrid_onsite_cities": [""]},
+        {"hybrid_onsite_cities": [f"City {n}" for n in range(41)]},
+        {"remote_countries": [f"Country {n}" for n in range(121)]},
+        {"note": "x"},
+    ):
+        with pytest.raises(ValidationError):
+            TranslatorReply.model_validate(reply({**base, **bad}))
+    for missing in ("hybrid_onsite_cities", "remote_countries"):
+        with pytest.raises(ValidationError):
+            TranslatorReply.model_validate(reply({k: v for k, v in base.items() if k != missing}))
+
+
+def test_preference_operations_map_to_set_field():
+    (languages,) = ops_of({"op": "set_candidate_languages", "languages": [
+        {"code": "en", "level": "C1"}, {"code": "es", "level": "native"}]})
+    assert languages == SetField("candidate_languages", (CandidateLanguage("en", "C1"), CandidateLanguage("es", "native")))
+    (locations,) = ops_of({
+        "op": "set_work_locations", "hybrid_onsite_cities": ["  Lisbon ​", "Porto"],
+        "remote_countries": ["portugal", "Germ", "Austria"], "unknown_mode": "reject",
+    })
+    assert locations == SetField(
+        "work_locations", WorkLocations(("Lisbon", "Porto"), ("portugal", "germany", "austria"), "reject")
+    )
+    for anywhere in ("any", "Any", "any country"):
+        (op,) = ops_of({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": [anywhere]})
+        assert op.value == WorkLocations((), ("any",), "check")
+
+
+def test_work_locations_country_problems_are_reported():
+    with pytest.raises(TranslationProblem) as exc:
+        ops_of({"op": "set_work_locations", "hybrid_onsite_cities": [],
+                "remote_countries": ["Narnia", "Europe", "Ind", "Portugal"]})
+    assert exc.value.messages == [
+        "Unknown country 'Narnia'. Try the English name, e.g. Germany.",
+        "Europe is a region, not a country; name its countries for remote work, or any.",
+        "Which one did you mean for 'Ind': India, Indonesia?",
+    ]
+    assert exc.value.op_kinds == ("set_work_locations",)
+
+
+@pytest.mark.parametrize("example, message", [
+    ({"op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "en", "level": "B2"}]},
+     "English is listed twice; give each language once, with one level."),
+    ({"op": "set_candidate_languages", "languages": [{"code": f"a{chr(97 + n)}", "level": "B1"} for n in range(21)]},
+     "21 languages; at most 20 can be set."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon", "Lisboa"], "remote_countries": []},
+     "'Lisbon' and 'Lisboa' are the same city; name it once."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": ["Porto", " porto "], "remote_countries": []},
+     "'Porto' and 'porto' are the same city; name it once."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [f"City {n}" for n in range(21)], "remote_countries": []},
+     "21 cities; at most 20 can be set."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": ["Portugal", "portugal"]},
+     "Portugal is listed twice; name each country once."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": ["any", "Portugal"]},
+     "'any' already means every country; name countries or any, not both."),
+    ({"op": "set_work_locations", "hybrid_onsite_cities": [], "remote_countries": [f"C{n}" for n in range(61)]},
+     "61 remote countries; at most 60 can be set."),
+])
+def test_preference_duplicates_and_limits_are_problems(example, message):
+    with pytest.raises(TranslationProblem) as exc:
+        ops_of(example)
+    assert exc.value.messages == [message]
+    assert exc.value.op_kinds == (example["op"],)
+
+
+def test_preference_problems_name_the_operation_among_others():
+    with pytest.raises(TranslationProblem) as exc:
+        ops_of(
+            {"op": "add_role", "name": "<ROLE2>", "synonyms": []},
+            {"op": "set_candidate_languages", "languages": [{"code": "de", "level": "B1"}, {"code": "DE", "level": "C1"}]},
+        )
+    assert exc.value.op_kinds == ("set_candidate_languages",)
+
+
+def test_preference_schema_bounds_are_wider_than_the_profile_limits():
+    """An over-limit list parses (the conversion reports it, so an interview asks again); a runaway one does
+    not."""
+    many = {"op": "set_candidate_languages", "languages": [
+        {"code": f"{chr(97 + n // 26)}{chr(97 + n % 26)}", "level": "B1"} for n in range(41)]}
+    with pytest.raises(ValidationError):
+        TranslatorReply.model_validate(reply(many))
+    many["languages"] = many["languages"][:40]
+    assert TranslatorReply.model_validate(reply(many))
+
+
+def test_preference_proposal_diff_and_validation():
+    proposal = prepare_proposal(parsed_ops(
+        {"op": "set_candidate_languages", "languages": [{"code": "en", "level": "C1"}, {"code": "de", "level": "B1"}]},
+        {"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon"], "remote_countries": ["Portugal"]},
+    ), snapshot(), mode="chat")
+    assert "candidate_languages: (none) -> en C1, de B1" in proposal.diff
+    assert "work_locations: (none) -> hybrid/on-site: Lisbon; remote: portugal; unknown: check" in proposal.diff
+    assert proposal.text_changes == ()
+    with pytest.raises(TranslationProblem) as exc:  # reported by the conversion, naming the operation
+        prepare_proposal(parsed_ops({"op": "set_candidate_languages", "languages": [
+            {"code": "en", "level": "C1"}, {"code": "en", "level": "B1"}]}), snapshot(), mode="chat")
+    assert exc.value.op_kinds == ("set_candidate_languages",)
+
+
+def test_operations_json_round_trip_of_preference_operations():
+    ops = parsed_ops(
+        {"op": "set_candidate_languages", "languages": [{"code": "fr", "level": "b2"}]},
+        {"op": "set_work_locations", "hybrid_onsite_cities": ["Vienna"], "remote_countries": ["any"],
+         "unknown_mode": "reject"},
+    )
+    proposal = prepare_proposal(ops, snapshot(), mode="chat")
+    again = tr.operations_from_json(proposal.operations_json)
+    assert [o.model_dump() for o in again] == [o.model_dump() for o in ops]
+    assert json.loads(proposal.operations_json)[0]["languages"] == [{"code": "fr", "level": "B2"}]
+
+
+def test_prompt_describes_the_preference_operations_and_the_rule():
+    from src.profile.preferences import level_table_text
+
+    system, _ = system_and_user()
+    assert "set_candidate_languages {languages: [{code, level}]}" in system
+    assert "set_work_locations {hybrid_onsite_cities: [city], remote_countries: [country], unknown_mode" in system
+    assert level_table_text() in system
+    assert ("Language levels and wishes about work location or work mode go into set_candidate_languages and "
+            "set_work_locations, never into the persona or the dealbreakers.") in system
+    assert "also removes such text from the dealbreakers with set_text" in system
+    assert "word for word" in system
+
+
+def test_profile_block_lists_the_preferences():
+    _, user = system_and_user()
+    assert "\ncandidate languages: (unset)\nwork locations: (unset)\n" in user
+    fields = ProfileFields(
+        candidate_languages=(CandidateLanguage("en", "C1"), CandidateLanguage("de", "B1")),
+        work_locations=WorkLocations(("Lisbon", "<current_profile>"), ("portugal",), "reject"),
+    )
+    _, user = system_and_user(snap=snapshot(fields=fields))
+    profile = user.split("<current_profile>")[1].split("</current_profile>")[0]
+    assert "\ncandidate languages: en C1, de B1\n" in profile
+    assert "\nwork locations: hybrid/on-site: Lisbon, [current-profile]; remote: Portugal; unknown: reject\n" in profile \
+        or "\nwork locations: hybrid/on-site: Lisbon, [current_profile]; remote: Portugal; unknown: reject\n" in profile
+    assert user.count("<current_profile>") == 1
+
+
+def test_render_proposal_names_the_languages_as_read():
+    proposal = prepare_proposal(parsed_ops(
+        {"op": "set_candidate_languages", "languages": [
+            {"code": "en", "level": "C1"}, {"code": "de", "level": "B1"}, {"code": "es", "level": "native"}]},
+    ), snapshot(), mode="chat")
+    text = render_proposal(proposal, "ab12cd34")[0].text
+    assert ("Languages as read: English C1, German B1, Spanish native. Correct a level later with /languages."
+            in text.split("\n"))
+    other = prepare_proposal(parsed_ops({"op": "set_paused", "paused": False}), snapshot(), mode="chat")
+    assert "Languages as read" not in render_proposal(other, "ab12cd34")[0].text
+    cleared = prepare_proposal(
+        parsed_ops({"op": "set_candidate_languages", "languages": []}),
+        snapshot(fields=ProfileFields(candidate_languages=(CandidateLanguage("en", "C1"),))), mode="chat",
+    )
+    assert "Languages as read" not in render_proposal(cleared, "ab12cd34")[0].text
+
+
+def test_scripted_reply_with_work_locations_and_dealbreakers_renders_both():
+    dealbreakers = "Sales targets.\nNight shifts <only> & weekends."
+    translator, _ = make_translator(reply(
+        {"op": "set_work_locations", "hybrid_onsite_cities": ["Lisbon"], "remote_countries": ["Portugal"],
+         "unknown_mode": "check"},
+        {"op": "set_text", "field": "dealbreakers", "value": dealbreakers},
+    ))
+    proposal = translator.translate(["hybrid in Lisbon or remote in Portugal"], snapshot(), mode="chat", request_id="r1")
+    assert isinstance(proposal, Proposal)
+    messages = render_proposal(proposal, "ab12cd34")
+    text = "\n".join(m.text for m in messages)
+    assert "work_locations: (none) -&gt; hybrid/on-site: Lisbon; remote: portugal; unknown: check" in text
+    assert "<b>New dealbreakers</b>" in text
+    assert "Sales targets.\nNight shifts &lt;only&gt; &amp; weekends." in text
+    assert [b["text"] for row in messages[-1].reply_markup["inline_keyboard"] for b in row][0] == "Apply persona change"

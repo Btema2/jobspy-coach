@@ -234,3 +234,93 @@ def test_sanitize_neutralises_tag_variants(text, expected):
 )
 def test_sanitize_leaves_tag_free_text_byte_identical(text):
     assert sanitize_profile_text(text) == text.strip()
+
+
+# --- fact mode: location and languages decided by code ----------------------------------------------
+
+from src.profile.preferences import level_table_text  # noqa: E402
+
+
+def _inputs(core="<CORE>", remote_only=True, **flags) -> RubricInputs:
+    return RubricInputs(
+        persona="<PERSONA>", core_role_definition=core, adjacent_role_definition="<ADJACENT>",
+        dealbreakers="<DEALBREAKERS>", bonus_criteria="<BONUS>", output_language="en",
+        wow_threshold=8.5, digest_threshold=6.5, remote_only=remote_only, **flags,
+    )
+
+
+_LANGUAGE_DIGEST = "and the required language level is compatible with the candidate's languages"
+_DO_NOT_JUDGE = "decided by the application from these facts"
+_LOCATION_ASPECT = "work location (work mode, city, country) fits the candidate"
+_LANGUAGE_ASPECT = "language levels meet the posting's requirements"
+
+
+def test_flags_default_false_and_render_today():
+    assert render_rubric(_inputs()) == render_rubric(
+        _inputs(code_decides_location=False, code_decides_languages=False)
+    )
+    today = render_rubric(_inputs())
+    assert "work_mode" not in today and "required_languages" not in today and "7." not in today
+
+
+def _facts_asked(prompt: str) -> None:
+    assert "7. Extract three facts from the posting" in prompt
+    for key in ('"work_mode": "remote" | "hybrid" | "onsite" | "unknown"', '"office_city": string | null',
+                '"required_languages": [{"code": string, "level": string | null, "required": boolean, '
+                '"quote": string}]'):
+        assert key in prompt
+    assert "not from the Location line alone" in prompt
+    assert '"nice to have", "a plus" or "an advantage"' in prompt
+    assert "at most 80 characters" in prompt
+    assert level_table_text() in prompt
+    assert "do not lower the score" in prompt and "do not set `hard_reject`" in prompt
+    assert "even when the persona or the DEALBREAKERS mention" in prompt
+    assert "The DEALBREAKERS still apply to everything else." in prompt
+
+
+def test_location_decided():
+    prompt = render_rubric(_inputs(code_decides_location=True))
+    _facts_asked(prompt)
+    assert "The job matches the CORE ROLES, with compatible language terms." in prompt
+    assert _LANGUAGE_DIGEST in prompt
+    assert "or a notable language mismatch." in prompt
+    assert "found with the remote filter" not in prompt
+    assert _LOCATION_ASPECT in prompt and _LANGUAGE_ASPECT not in prompt
+    assert "location and language" not in prompt
+
+
+def test_languages_decided():
+    prompt = render_rubric(_inputs(code_decides_languages=True))
+    _facts_asked(prompt)
+    assert "The job matches the CORE ROLES, with compatible location terms." in prompt
+    assert _LANGUAGE_DIGEST not in prompt
+    assert "where the candidate's background is transferable." in prompt
+    assert "or a notable location mismatch." in prompt
+    assert "found with the remote filter" in prompt
+    assert _LANGUAGE_ASPECT in prompt and _LOCATION_ASPECT not in prompt
+
+
+def test_both_decided():
+    prompt = render_rubric(_inputs(code_decides_location=True, code_decides_languages=True))
+    _facts_asked(prompt)
+    assert "The job matches the CORE ROLES. Set `is_core_role`" in prompt
+    assert "compatible" not in prompt.split("MARGINAL")[0].split("WOW")[1]
+    assert _LANGUAGE_DIGEST not in prompt
+    assert "Partial or unclear overlap with the core and adjacent roles.\n" in prompt
+    assert "mismatch" not in prompt
+    assert "found with the remote filter" not in prompt
+    assert _LOCATION_ASPECT in prompt and _LANGUAGE_ASPECT in prompt
+
+
+def test_fact_mode_without_core_definition():
+    prompt = render_rubric(_inputs(core="", code_decides_location=True, code_decides_languages=True))
+    assert "An excellent match for the candidate persona. Set `is_core_role`" in prompt
+    location_only = render_rubric(_inputs(core="", code_decides_location=True))
+    assert "An excellent match for the candidate persona, with compatible language terms." in location_only
+
+
+def test_fact_mode_output_format_is_valid_shape():
+    prompt = render_rubric(_inputs(code_decides_location=True))
+    block = prompt.split("OUTPUT FORMAT:")[1]
+    assert '"matches_bonus_criteria": boolean,\n  "work_mode"' in block
+    assert block.rstrip().endswith("}")

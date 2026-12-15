@@ -93,3 +93,41 @@ def test_country_match_is_frozen_data():
     assert match.country == "poland"
     with pytest.raises(Exception):
         match.name = "x"  # type: ignore[misc]
+
+
+# --- country_key: exact name or alias only --------------------------------------------------------
+
+
+@pytest.mark.parametrize("country", sorted(KNOWN_COUNTRIES))
+def test_country_key_of_every_name_and_key(country):
+    from src.bot.countries import country_key
+
+    assert country_key(COUNTRIES[country].name) == country
+    assert country_key(country) == country
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Portugal", "portugal"),
+        ("  PORTUGAL ", "portugal"),
+        ("Deutschland", "germany"),
+        ("Österreich", "austria"),
+        ("Osterreich", "austria"),
+        ("United States", "usa"),
+        ("UK", "uk"),
+        ("TÜRKİYE", "türkiye"),
+        ("España", "spain"),
+    ],
+)
+def test_country_key_exact_names_and_aliases(text, expected):
+    from src.bot.countries import country_key
+
+    assert country_key(text) == expected
+
+
+@pytest.mark.parametrize("text", ["Europe", "worldwide", "germ", "port", "united", "Lisbon", "", "   ", "xx"])
+def test_country_key_has_no_regions_and_no_prefixes(text):
+    from src.bot.countries import country_key
+
+    assert country_key(text) is None

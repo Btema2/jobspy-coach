@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from src.profile.errors import ProfileCompileError, VersionConflict
+from src.profile.errors import ProfileCompileError, ProfileValidationError, VersionConflict
 from src.profile.snapshot import (
     SNAPSHOT_SCHEMA,
     Market,
@@ -20,8 +20,12 @@ from src.profile.snapshot import (
     RoleTerm,
     Rule,
     VersionInfo,
+    candidate_languages_from_data,
+    candidate_languages_to_data,
     snapshot_from_dict,
     snapshot_to_dict,
+    work_locations_from_data,
+    work_locations_to_data,
 )
 from src.storage.db import Database
 
@@ -33,6 +37,8 @@ _FIELD_COLUMNS = (
     "bonus_points", "output_language", "target_level", "wow_threshold", "digest_threshold",
     "max_calls_per_cycle", "paused",
 )
+# Structured preferences, stored as JSON text ('[]' / '{}' are the column defaults and mean "not set").
+_JSON_COLUMNS = ("candidate_languages", "work_locations")
 
 
 class ProfileStore:
@@ -67,12 +73,16 @@ class ProfileStore:
                 conn.execute("COMMIT")
         try:
             return self._decode(profile_rows[0], role_rows, term_rows, market_rows, pinned_rows, rule_rows)
-        except (ValueError, KeyError, TypeError) as exc:  # a hand-edited or damaged row (JSON, field mapping)
+        except (ValueError, KeyError, TypeError, ProfileValidationError) as exc:  # a hand-edited or damaged row
             raise ProfileCompileError(f"stored profile is unreadable: {exc}") from exc
 
     @staticmethod
     def _decode(p, role_rows, term_rows, market_rows, pinned_rows, rule_rows) -> ProfileSnapshot:
-        fields = ProfileFields(**{**{c: p[c] for c in _FIELD_COLUMNS}, "paused": bool(p["paused"])})
+        values = {c: p[c] for c in _FIELD_COLUMNS}
+        values["paused"] = bool(p["paused"])
+        values["candidate_languages"] = candidate_languages_from_data(json.loads(p["candidate_languages"]))
+        values["work_locations"] = work_locations_from_data(json.loads(p["work_locations"]))
+        fields = ProfileFields(**values)
         terms_by_role: dict = {}
         for t in term_rows:
             terms_by_role.setdefault(t["role_id"], []).append(RoleTerm(t["term"], t["language"]))
@@ -161,15 +171,18 @@ class ProfileStore:
         f = snap.fields
         values = [getattr(f, c) for c in _FIELD_COLUMNS]
         values[_FIELD_COLUMNS.index("paused")] = int(f.paused)
+        values.append(json.dumps(candidate_languages_to_data(f.candidate_languages)))
+        values.append(json.dumps(work_locations_to_data(f.work_locations)))
+        all_columns = _FIELD_COLUMNS + _JSON_COLUMNS
         if exists:
-            assignments = ", ".join(f"{c} = ?" for c in _FIELD_COLUMNS)
+            assignments = ", ".join(f"{c} = ?" for c in all_columns)
             conn.execute(
                 f"UPDATE profile SET version = ?, {assignments}, updated_at = ? WHERE id = 1",
                 [version, *values, now],
             )
         else:
-            columns = ", ".join(_FIELD_COLUMNS)
-            marks = ", ".join("?" for _ in _FIELD_COLUMNS)
+            columns = ", ".join(all_columns)
+            marks = ", ".join("?" for _ in all_columns)
             conn.execute(
                 f"INSERT INTO profile (id, version, {columns}, updated_at) VALUES (1, ?, {marks}, ?)",
                 [version, *values, now],

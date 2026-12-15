@@ -304,6 +304,35 @@ def test_rebucket_dry_run_writes_nothing(db):
     assert _row(db, job_id).notification_status == "pending"
 
 
+def test_rebucket_counts_only_the_rows_written(db, monkeypatch):
+    """A row alerted between the read and the write is skipped by the status guard and counted nowhere."""
+    alerted_id = _evaluated(db, 1, raw=7.0, score=7.0, title="Alerted meanwhile")
+    moved_id = _evaluated(db, 2, raw=6.0, score=6.0, status="dismissed", title="Moved")
+    real = db.apply_rebucket_ids
+
+    def alert_first(changes):
+        _set(db, alerted_id, notification_status="instant_sent")
+        return real(changes)
+
+    monkeypatch.setattr(db, "apply_rebucket_ids", alert_first)
+    result = rebucket_evaluated(db, _policy(digest_threshold=7.5, wow_threshold=8.5))
+    assert result.checked == 2
+    assert (result.changed, result.to_digest, result.to_dismissed) == (0, 0, 0)
+    assert result.samples == ()
+    assert _row(db, alerted_id).notification_status == "instant_sent"
+
+    _set(db, alerted_id, notification_status="dismissed")
+    result = rebucket_evaluated(db, _policy(digest_threshold=5.5))  # both would move; one is alerted meanwhile
+    assert (result.changed, result.to_digest, result.to_dismissed, result.samples) == (1, 1, 0, ("Moved",))
+    assert _row(db, moved_id).notification_status == "pending"
+
+
+def test_rebucket_dry_run_counts_the_planned_rows(db):
+    _evaluated(db, 1, raw=7.0, score=7.0, title="Planned")
+    result = rebucket_evaluated(db, _policy(digest_threshold=7.5), dry_run=True)
+    assert (result.changed, result.to_digest, result.to_dismissed, result.samples) == (1, 0, 1, ("Planned",))
+
+
 def test_rebucket_applies_a_title_rule_that_now_matches(db):
     job_id = _evaluated(db, 1, raw=8.0, score=8.0, title="<TERM> coach")
     rebucket_evaluated(db, _policy(rules=(_rule("<TERM>"),)))
@@ -317,6 +346,13 @@ def test_apply_rebucket_guards_status(db):
     assert _row(db, sent_id).notification_status == "digest_sent"
     assert _row(db, pending_id).notification_status == "dismissed"
     assert db.apply_rebucket([]) == 0
+
+
+def test_apply_rebucket_ids_names_the_rows_written(db):
+    sent_id = _evaluated(db, 1, status="digest_sent")
+    pending_id = _evaluated(db, 2)
+    assert db.apply_rebucket_ids([(sent_id, 1.0, "dismissed"), (pending_id, 1.0, "dismissed")]) == {pending_id}
+    assert db.apply_rebucket_ids([]) == set()
 
 
 def test_rebucket_skips_rows_older_than_the_pending_expiry_window(db):
@@ -334,3 +370,225 @@ def test_rebucket_skips_rows_older_than_the_pending_expiry_window(db):
     assert _row(db, old_id).notification_status == "dismissed"  # would only expire at the next digest
     assert _row(db, old_pending).eval_score == 7.0
     assert rebucket_evaluated(db, _policy(), dry_run=True).too_old == 2
+
+
+# --- re-bucket with stored facts (location and language re-decided without LLM) ------------------
+
+import json  # noqa: E402
+
+from src.profile.snapshot import CandidateLanguage, WorkLocations  # noqa: E402
+
+
+def _with_facts(db: Database, job_id: int, mode="onsite", city="Munich", languages=()) -> None:
+    _set(db, job_id, eval_work_mode=mode, eval_office_city=city, eval_required_languages=json.dumps(
+        [{"code": c, "level": lvl, "required": True, "quote": ""} for c, lvl in languages]
+    ))
+
+
+def _fit_policy(cities=(), countries=(), mode="check", languages=(), **kw) -> ScoringPolicy:
+    return _policy(
+        work_locations=WorkLocations(tuple(cities), tuple(countries), mode),
+        candidate_languages=tuple(CandidateLanguage(c, lvl) for c, lvl in languages),
+        **kw,
+    )
+
+
+def test_rebucket_redecides_location_from_stored_facts(db):
+    job_id = _evaluated(db, 1, raw=9.0, score=9.0)
+    _with_facts(db, job_id, "onsite", "München")
+
+    result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",)))
+    assert (result.checked, result.changed, result.to_dismissed, result.no_facts) == (1, 1, 1, 0)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status) == (2.0, "dismissed")
+    assert (row.eval_location_verdict, row.eval_location_reason) == ("mismatch", "city_outside")
+    assert row.eval_reject_cause == "location"
+    assert (row.eval_work_mode, row.eval_office_city) == ("onsite", "München")  # facts untouched
+
+    result = rebucket_evaluated(db, _fit_policy(cities=("Munich",)))
+    assert (result.changed, result.to_digest, result.details_updated) == (1, 1, 0)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_is_wow) == (9.0, "pending", False)
+    assert (row.eval_location_verdict, row.eval_location_reason, row.eval_reject_cause) == ("ok", "city_ok", None)
+
+    again = rebucket_evaluated(db, _fit_policy(cities=("Munich",)))
+    assert (again.changed, again.details_updated) == (0, 0)
+
+
+def test_rebucket_clears_verdicts_when_preferences_are_emptied(db):
+    job_id = _evaluated(db, 1, raw=9.0, score=9.0)
+    _with_facts(db, job_id, "remote", None)
+    rebucket_evaluated(db, _fit_policy(countries=("any",)))
+    assert _row(db, job_id).eval_location_verdict == "ok"
+
+    result = rebucket_evaluated(db, _policy())
+    # only the verdict columns change: written, but not counted as a moved job
+    assert (result.changed, result.details_updated, result.no_facts) == (0, 1, 0)
+    assert (result.to_digest, result.to_dismissed, result.samples) == (0, 0, ())
+    row = _row(db, job_id)
+    assert (row.eval_location_verdict, row.eval_location_reason) == (None, None)
+    assert row.eval_score == 9.0 and row.eval_work_mode == "remote"
+
+
+def test_rebucket_redecides_languages(db):
+    job_id = _evaluated(db, 1, raw=9.0, score=9.0)
+    _with_facts(db, job_id, "remote", None, languages=(("de", "B2"),))
+
+    rebucket_evaluated(db, _fit_policy(languages=(("de", "B1"),)))
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_language_verdict) == (8.0, "pending", "stretch")
+    assert row.eval_language_checks == [{"code": "de", "need": "B2", "have": "B1", "verdict": "stretch"}]
+    assert row.eval_location_verdict is None
+
+    rebucket_evaluated(db, _fit_policy(languages=(("de", "A2"),)))
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_reject_cause) == (2.0, "dismissed", "language")
+
+    rebucket_evaluated(db, _fit_policy(languages=(("de", "C1"),)))
+    row = _row(db, job_id)
+    assert (row.eval_score, row.eval_language_verdict, row.eval_reject_cause) == (9.0, "ok", None)
+
+
+def test_rebucket_check_caps_below_wow_and_never_sets_wow(db):
+    job_id = _evaluated(db, 1, raw=10.0, score=10.0)
+    _with_facts(db, job_id, "unknown", None)
+    _set(db, job_id, eval_is_wow=1)
+    rebucket_evaluated(db, _fit_policy(cities=("Lisbon",)))
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_is_wow) == (8.4, "pending", False)
+    assert (row.eval_location_verdict, row.eval_location_reason) == ("unclear", "unknown_city_outside")
+
+
+def test_rebucket_counts_rows_without_facts_and_still_rebuckets_them(db):
+    old = _evaluated(db, 1, raw=7.0, score=7.0)
+    with_facts = _evaluated(db, 2, raw=7.0, score=7.0)
+    _with_facts(db, with_facts, "hybrid", "Porto")
+
+    result = rebucket_evaluated(db, _fit_policy(cities=("Porto",), digest_threshold=7.5))
+    assert (result.checked, result.no_facts, result.changed, result.to_dismissed) == (2, 1, 2, 2)
+    row = _row(db, old)
+    assert row.notification_status == "dismissed" and row.eval_location_verdict is None
+    assert _row(db, with_facts).eval_location_verdict == "ok"
+
+    assert rebucket_evaluated(db, _policy(), dry_run=True).no_facts == 0  # no preference: nothing to re-decide
+
+
+def test_rebucket_keeps_a_row_whose_answer_had_no_facts_below_wow(db):
+    """Evaluated in fact mode, but the answer reported no work mode: no facts were stored, only the reason
+    ``facts_missing``. A re-score cannot re-decide it (counted in ``no_facts``), but it keeps the cap below
+    WOW while a preference is set; a re-score under the same policy changes nothing."""
+    job_id = _evaluated(db, 1, raw=9.5, score=8.4)
+    _set(db, job_id, eval_location_verdict="unclear", eval_location_reason="facts_missing")
+
+    result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",), mode="reject"))
+    assert (result.checked, result.no_facts) == (1, 1)
+    assert (result.changed, result.details_updated, result.to_digest, result.to_dismissed) == (0, 0, 0, 0)
+    assert result.samples == ()
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_is_wow) == (8.4, "pending", False)
+    assert row.eval_work_mode is None and row.eval_reject_cause is None
+    assert (row.eval_location_verdict, row.eval_location_reason) == ("unclear", "facts_missing")
+
+
+def test_rebucket_of_a_row_without_facts_follows_the_current_preferences(db):
+    job_id = _evaluated(db, 1, raw=9.5, score=8.4)
+    _set(db, job_id, eval_location_verdict="unclear", eval_location_reason="facts_missing")
+
+    # only languages now: no location verdict, the reason stays, the job stays below WOW
+    result = rebucket_evaluated(db, _fit_policy(languages=(("en", "C1"),)))
+    assert (result.changed, result.details_updated) == (0, 1)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status) == (8.4, "pending")
+    assert (row.eval_location_verdict, row.eval_location_reason) == (None, "facts_missing")
+
+    # work locations again: the verdict comes back, still nothing moves
+    result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",)))
+    assert (result.changed, result.details_updated) == (0, 1)
+    assert (_row(db, job_id).eval_location_verdict, _row(db, job_id).eval_location_reason) == (
+        "unclear", "facts_missing")
+
+    # both preferences cleared: no fit at all, as for any row without facts
+    result = rebucket_evaluated(db, _policy())
+    assert (result.changed, result.to_digest, result.no_facts) == (1, 1, 0)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status) == (9.5, "pending")
+    assert (row.eval_location_verdict, row.eval_location_reason) == (None, None)
+
+
+def test_rebucket_keeps_a_languages_only_row_without_facts_below_wow(db):
+    job_id = _evaluated(db, 1, raw=9.5, score=8.4)
+    _set(db, job_id, eval_location_reason="facts_missing")  # languages only: no location verdict
+
+    policy = _fit_policy(languages=(("en", "C1"), ("de", "B1")))
+    result = rebucket_evaluated(db, policy)
+    assert (result.checked, result.no_facts, result.changed, result.details_updated) == (1, 1, 0, 0)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_is_wow) == (8.4, "pending", False)
+    assert (row.eval_location_verdict, row.eval_location_reason, row.eval_language_verdict) == (
+        None, "facts_missing", None)
+    assert rebucket_evaluated(db, policy).changed == 0
+
+
+def test_rebucket_writes_the_reject_cause_of_older_rows(db):
+    job_id = _evaluated(db, 1, raw=8.0, score=2.0, reject=True, status="dismissed")
+    result = rebucket_evaluated(db, _policy())
+    # the first re-score after the upgrade only fills in the cause: no job moved
+    assert (result.changed, result.details_updated, result.to_digest, result.to_dismissed) == (0, 1, 0, 0)
+    assert result.samples == ()
+    assert _row(db, job_id).eval_reject_cause == "dealbreaker"
+    again = rebucket_evaluated(db, _policy())
+    assert (again.changed, again.details_updated) == (0, 0)
+
+
+def test_rebucket_counts_moved_rows_and_explanation_updates_apart(db):
+    moved = _evaluated(db, 1, raw=7.0, score=7.0, title="Moved role")
+    details = _evaluated(db, 2, raw=8.0, score=2.0, reject=True, status="dismissed", title="Cause only")
+
+    dry = rebucket_evaluated(db, _policy(digest_threshold=7.5), dry_run=True)
+    assert (dry.changed, dry.details_updated, dry.to_dismissed, dry.samples) == (1, 1, 1, ("Moved role",))
+    assert _row(db, details).eval_reject_cause is None
+
+    result = rebucket_evaluated(db, _policy(digest_threshold=7.5))
+    assert (result.checked, result.changed, result.details_updated) == (2, 1, 1)
+    assert (result.to_digest, result.to_dismissed, result.samples) == (0, 1, ("Moved role",))
+    assert _row(db, moved).notification_status == "dismissed"
+    assert _row(db, details).eval_reject_cause == "dealbreaker"
+
+
+def test_rebucket_with_facts_respects_status_and_window(db):
+    sent = {s: _evaluated(db, n, raw=9.0, score=9.0, status=s) for n, s in
+            enumerate(("instant_sent", "digest_sent", "expired_dismissed"), start=1)}
+    old = _evaluated(db, 4, raw=9.0, score=9.0)
+    for job_id in (*sent.values(), old):
+        _with_facts(db, job_id, "onsite", "Vienna")
+    with db._get_connection() as conn:
+        conn.execute("UPDATE jobs SET created_at = datetime('now', '-8 days') WHERE id = ?", (old,))
+        conn.commit()
+
+    result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",)))
+
+    assert (result.checked, result.changed, result.too_old) == (0, 0, 1)
+    for status, job_id in sent.items():
+        row = _row(db, job_id)
+        assert (row.notification_status, row.eval_score, row.eval_location_verdict) == (status, 9.0, None)
+    assert _row(db, old).eval_location_verdict is None
+
+
+def test_rebucket_dry_run_with_facts_writes_nothing(db):
+    job_id = _evaluated(db, 1, raw=9.0, score=9.0)
+    _with_facts(db, job_id, "onsite", "Vienna")
+    result = rebucket_evaluated(db, _fit_policy(cities=("Lisbon",)), dry_run=True)
+    assert (result.changed, result.to_dismissed) == (1, 1)
+    row = _row(db, job_id)
+    assert (row.eval_score, row.notification_status, row.eval_location_verdict, row.eval_reject_cause) == (
+        9.0, "pending", None, None
+    )
+
+
+def test_rebucket_reads_damaged_facts_leniently(db):
+    job_id = _evaluated(db, 1, raw=9.0, score=9.0)
+    _set(db, job_id, eval_work_mode="sideways", eval_required_languages="{broken")
+    rebucket_evaluated(db, _fit_policy(cities=("Lisbon",), languages=(("en", "C1"),)))
+    row = _row(db, job_id)
+    assert (row.eval_location_verdict, row.eval_location_reason) == ("unclear", "unknown_city_outside")
+    assert row.eval_language_verdict == "ok" and row.eval_language_checks == []

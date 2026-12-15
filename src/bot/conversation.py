@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.bot.chat_llm import ChatLLMError, ChatLLMLimited, ChatLLMNotConfigured, describe_failure
 from src.bot.client import TelegramApiError, TelegramBotClient
-from src.bot.commands import BotContext, not_applied, trigger_note
+from src.bot.commands import BotContext, not_applied, preferences_changed, rescore_offer, trigger_note
 from src.bot.conversation_store import ConversationState, ConversationStore, PendingChange
 from src.bot.cv import MAX_CV_BYTES, CvError, CvText, build_preview, read_cv, read_text_file
 from src.bot.cv import TOO_LARGE_REPLY as CV_TOO_LARGE_REPLY
@@ -175,6 +175,7 @@ _SLOT_BY_OP = {
     "add_role": "roles", "remove_role": "roles", "add_role_term": "roles", "remove_role_term": "roles",
     "add_rule": "avoid", "remove_rule": "avoid", "modify_rule": "avoid",
     "set_target_level": "level",
+    "set_work_locations": "markets", "set_candidate_languages": "languages",
 }
 
 
@@ -871,6 +872,8 @@ class ConversationService:
             extra.append(self._trigger())
         if taken.mode in _INTERVIEW_PROPOSAL_MODES and result.new is not None and result.new.fields.paused:
             extra.append(PAUSED_NOTE)
+        if preferences_changed(result):  # recent jobs can be re-decided from their stored facts
+            return [rescore_offer(render_apply(result, extra))]
         return _reply(render_apply(result, extra))
 
     def _trigger(self) -> str:
