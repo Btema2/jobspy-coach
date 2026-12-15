@@ -294,16 +294,24 @@ Found in the branch review:
     stores no facts and gets location verdict `unclear` with reason `facts_missing` (when work locations are set):
     capped below WOW and marked check, never rejected, whatever `unknown_mode` says; no language verdict. With only
     languages set it is capped below WOW too. Before, it was stored as a real `unknown` with no languages, so
-    `unknown_mode: reject` rejected good jobs and every language check passed. A re-score treats such a row as a
-    row without facts.
+    `unknown_mode: reject` rejected good jobs and every language check passed. The row stores
+    `eval_location_reason = facts_missing` (the verdict only when work locations are set), so a re-score under
+    preferences that still extract facts keeps it below WOW (`stored_fit`), and its location and languages count as
+    `no facts`. Only an absent `work_mode` key counts as missing: an explicit null or an unreadable value is the
+    model saying it does not know, read as `unknown` with the other facts kept.
 21. **Country-aware city matching.** A listed city in the table does not match a job whose location names another
     country (`London, Ontario, Canada` is not London), and python-jobspy's US form `City, ST` with a real US state
     code (50 states and DC) is read as the USA (`Dublin, OH` is not Ireland; `Remote, EU` stays unknown).
 22. **Translator limits.** Duplicate or over-limit languages, cities and countries are reported by the
     translator (so an interview draft asks the question again) instead of failing validation later; the
     translator schema accepts lists up to twice the profile limits so those checks are reachable.
-23. **Alert place.** The place shown is the city the decision read (the office city read like a location, else the
-    job city, else the country), never a remote word from the office city.
+23. **Alert place.** The place shown is the place the decision read: for hybrid / on-site the city (the office city
+    read like a location, else the job city), for an unknown work mode the job city, for a remote decision the
+    country; never a remote word from the office city (`fit_place`).
+24. **Country of a matched city.** A listed city is checked against the country of the text the city came from
+    (`place_city_and_country`): office `"Munich, Germany"` on a job located `"United States"` is Munich.
 
 Known limits: Canadian province codes are not read (`London, ON` names no country, so the city table reads it as
-London in the UK); `City, DE` / `IN` / `CA` is read as a US state, as python-jobspy itself does.
+London in the UK); `City, DE` / `IN` / `CA` is read as a US state, as python-jobspy itself does; a bare office city
+next to a country-only location ignores that country (office `"London"`, location `"Canada"` matches a listed
+London).
