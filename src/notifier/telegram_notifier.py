@@ -1,13 +1,24 @@
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 import httpx
 
 from src.logging_config import redact_secrets
-from src.notifier.templates import format_digest_chunks, format_wow_alert
+from src.notifier.templates import digest_markup, format_digest_messages, format_wow_alert
 from src.storage.models import JobPosting
 
 logger = logging.getLogger(__name__)
+
+# (chat id, message id) of one delivered copy; the id is None when Telegram's answer did not carry one.
+Delivery = Tuple[str, Optional[int]]
+
+
+class SentLog(Protocol):
+    """Where delivered alert and digest messages are remembered (``FeedbackStore.record_sent``)."""
+
+    def record_sent(
+        self, chat_id: int, message_id: int, items: Sequence[Tuple[int, int]], kind: str, now: float
+    ) -> None: ...
 
 
 class TelegramNotifier:
@@ -28,6 +39,9 @@ class TelegramNotifier:
         self._client = client or httpx.Client(timeout=self.timeout)
         # Messages the last ``send_daily_digest`` planned (its chunks); the return value is the delivered count.
         self.last_digest_total = 0
+        # Set by the daemon: every delivered copy of an alert or digest message is recorded there, so a reply
+        # to it (or a button on it) can be tied to its job. None: nothing is recorded.
+        self.sent_log: Optional[SentLog] = None
 
     @classmethod
     def from_settings(
@@ -67,18 +81,39 @@ class TelegramNotifier:
 
     def send_message(self, html_text: str, reply_markup: Optional[Dict[str, Any]] = None) -> bool:
         """Send to the alert chat and to every further member; True when at least one of them got it."""
+        return bool(self.deliver(html_text, reply_markup))
+
+    def deliver(self, html_text: str, reply_markup: Optional[Dict[str, Any]] = None) -> List[Delivery]:
+        """Like ``send_message``, but the copies that were delivered: ``(chat id, message id)`` each."""
         if not self.token or not self.chat_id:
             logger.warning("Telegram Bot Token or Chat ID not configured. Skipping notification.")
-            return False
-        delivered = False
+            return []
+        delivered: List[Delivery] = []
         for index, chat in enumerate(self._recipients()):
-            if self._send_one(chat, html_text, reply_markup):
-                delivered = True
+            ok, message_id = self._send_one(chat, html_text, reply_markup)
+            if ok:
+                delivered.append((chat, message_id))
             elif index > 0:  # the chat id is private: the member's position only
                 logger.warning("Telegram notification not delivered to member %d", index + 1)
         return delivered
 
-    def _send_one(self, chat_id: str, html_text: str, reply_markup: Optional[Dict[str, Any]]) -> bool:
+    def _record(self, deliveries: Sequence[Delivery], items: Sequence[Tuple[int, int]], kind: str) -> None:
+        """Remember the delivered copies (best effort: a failure never undoes a delivery; logged by type)."""
+        if self.sent_log is None or not items:
+            return
+        now = time.time()
+        for chat, message_id in deliveries:
+            if message_id is None:
+                continue
+            try:
+                self.sent_log.record_sent(int(chat), message_id, items, kind, now)
+            except Exception as exc:
+                logger.warning("Could not record a sent %s message: %s", kind, type(exc).__name__)
+
+    def _send_one(
+        self, chat_id: str, html_text: str, reply_markup: Optional[Dict[str, Any]]
+    ) -> Tuple[bool, Optional[int]]:
+        """One sendMessage call (with up to two 429 retries): delivered, and the message id Telegram returned."""
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
             "text": html_text,
@@ -116,22 +151,26 @@ class TelegramNotifier:
                         logger.error(
                             f"Telegram rate limited (429). Max retries ({max_retries}) exceeded."
                         )
-                        return False
+                        return False, None
 
                 resp.raise_for_status()
-                return True
+                return True, _message_id(resp)
             except httpx.HTTPStatusError as e:
                 # Never log str(e): httpx embeds the full request URL, which contains the bot token.
                 logger.error(f"Telegram HTTP error: status {e.response.status_code}")
-                return False
+                return False, None
             except Exception as e:
                 # str(e) may embed the request URL (bot token): always pass it through the shared redactor.
                 logger.error(f"Failed to send Telegram notification: {type(e).__name__}: {redact_secrets(str(e))}")
-                return False
+                return False, None
+        return False, None
 
     def send_wow_alert(self, job: JobPosting, lang: Optional[str] = None) -> bool:
         text, markup = format_wow_alert(job, lang=lang)
-        return self.send_message(text, reply_markup=markup)
+        deliveries = self.deliver(text, reply_markup=markup)
+        if job.id is not None:
+            self._record(deliveries, [(1, job.id)], "wow")
+        return bool(deliveries)
 
     def send_daily_digest(
         self,
@@ -145,14 +184,28 @@ class TelegramNotifier:
         if not jobs:
             return 0
 
-        chunks = format_digest_chunks(
+        messages = format_digest_messages(
             jobs, date_str=date_str, update_notice=update_notice, lang=lang, health_line=health_line
         )
-        self.last_digest_total = len(chunks)
+        self.last_digest_total = len(messages)
         sent_count = 0
-        for chunk in chunks:
-            if self.send_message(chunk):
+        for chunk, shown in messages:
+            items = [(item_no, job.id) for item_no, job in shown if job.id is not None]
+            deliveries = self.deliver(chunk, reply_markup=digest_markup(items, lang))
+            if deliveries:
                 sent_count += 1
+                self._record(deliveries, items, "digest")
             # Respect 1 msg/sec pacing
             time.sleep(1.0)
         return sent_count
+
+
+def _message_id(response: Any) -> Optional[int]:
+    """``result.message_id`` of a sendMessage answer (None when the body does not carry one)."""
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    result = body.get("result") if isinstance(body, dict) else None
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    return message_id if isinstance(message_id, int) and not isinstance(message_id, bool) else None

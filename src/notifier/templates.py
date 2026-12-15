@@ -1,5 +1,5 @@
 import html
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from src.evaluator.schemas import WORK_MODES
 from src.evaluator.scoring import LOCATION_REASONS, REASON_FACTS_MISSING, fit_place
 from src.i18n import language_name, t
@@ -151,12 +151,76 @@ def format_wow_alert(job: JobPosting, lang: Optional[str] = None) -> Tuple[str, 
         reasoning=reasoning_esc,
     )
 
-    markup = {
-        "inline_keyboard": [
-            [{"text": t("wow_button", lang), "url": job.job_url}]
-        ]
-    }
-    return msg, markup
+    return msg, wow_markup(job, lang)
+
+
+# --- feedback buttons ------------------------------------------------------------------------------------
+
+FEEDBACK_PREFIX = "fb:"  # fb:<job_id>:up|down
+REASON_PREFIX = "fr:"  # fr:<job_id>:<reason code>
+FEEDBACK_REASONS = ("wrong_role", "location", "language", "seniority", "requirements", "other")
+# (verdict, reason code or None) of one member for one job
+FeedbackState = Tuple[str, Optional[str]]
+
+
+def _item_label(label: str, item_no: Optional[int], lang: Optional[str]) -> str:
+    return t("fb_item", lang, n=str(item_no), label=label) if item_no is not None else label
+
+
+def verdict_row(
+    job_id: int, lang: Optional[str], item_no: Optional[int] = None, state: Optional[FeedbackState] = None
+) -> List[Dict[str, Any]]:
+    """``👍`` / ``👎`` for one job (``#N`` in front on a digest); the chosen one carries ``✓`` (and its reason)."""
+    up, down = t("fb_up", lang), t("fb_down", lang)
+    if state is not None and state[0] == "up":
+        up = t("fb_chosen", lang, label=up)
+    elif state is not None and state[0] == "down":
+        reason = state[1]
+        if reason in FEEDBACK_REASONS:
+            down = t("fb_chosen_reason", lang, label=down, reason=t(f"fb_reason_{reason}", lang))
+        else:
+            down = t("fb_chosen", lang, label=down)
+    return [
+        {"text": _item_label(up, item_no, lang), "callback_data": f"{FEEDBACK_PREFIX}{job_id}:up"},
+        {"text": _item_label(down, item_no, lang), "callback_data": f"{FEEDBACK_PREFIX}{job_id}:down"},
+    ]
+
+
+def reason_rows(job_id: int, lang: Optional[str], item_no: Optional[int] = None) -> List[List[Dict[str, Any]]]:
+    """The one-tap reasons after a 👎, two per row."""
+    buttons = [
+        {"text": _item_label(t(f"fb_reason_{code}", lang), item_no, lang),
+         "callback_data": f"{REASON_PREFIX}{job_id}:{code}"}
+        for code in FEEDBACK_REASONS
+    ]
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+def wow_markup(
+    job: JobPosting, lang: Optional[str] = None, state: Optional[FeedbackState] = None, reasons: bool = False
+) -> Dict[str, Any]:
+    """The open-job button, then (for a stored job) the feedback row, or the reasons after a 👎."""
+    rows: List[List[Dict[str, Any]]] = [[{"text": t("wow_button", lang), "url": job.job_url}]]
+    if job.id is not None:
+        rows.extend(reason_rows(job.id, lang) if reasons else [verdict_row(job.id, lang, state=state)])
+    return {"inline_keyboard": rows}
+
+
+def digest_markup(
+    items: Sequence[Tuple[int, int]],
+    lang: Optional[str] = None,
+    states: Optional[Dict[int, FeedbackState]] = None,
+    reasons_for: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """One ``#N 👍`` / ``#N 👎`` row per ``(item_no, job_id)``; item ``reasons_for`` shows its reasons instead."""
+    states = states or {}
+    rows: List[List[Dict[str, Any]]] = []
+    for item_no, job_id in items:
+        if item_no == reasons_for:
+            rows.extend(reason_rows(job_id, lang, item_no))
+        else:
+            rows.append(verdict_row(job_id, lang, item_no, states.get(job_id)))
+    return {"inline_keyboard": rows} if rows else None
 
 
 def format_version_update_notice(result: VersionCheckResult, lang: Optional[str] = None) -> str:
@@ -174,13 +238,27 @@ def format_digest_chunks(
     health_line: Optional[str] = None,
 ) -> List[str]:
     """The digest as HTML chunks; ``health_line`` (the morning health block) and ``update_notice`` close the last."""
+    return [text for text, _ in format_digest_messages(
+        jobs, date_str, update_notice=update_notice, lang=lang, health_line=health_line
+    )]
+
+
+def format_digest_messages(
+    jobs: List[JobPosting],
+    date_str: str,
+    update_notice: Optional[str] = None,
+    lang: Optional[str] = None,
+    health_line: Optional[str] = None,
+) -> List[Tuple[str, List[Tuple[int, JobPosting]]]]:
+    """``format_digest_chunks`` with the ``(item number, job)`` pairs each chunk shows (for its buttons)."""
     date_esc = html.escape(date_str or "")
     header = t("digest_header", lang, date=date_esc, count=str(len(jobs)))
     standard_footer = t("digest_footer", lang)
     final_footer = standard_footer + (health_line or "") + (update_notice if update_notice else "")
 
-    chunks = []
+    chunks: List[Tuple[str, List[Tuple[int, JobPosting]]]] = []
     current_chunk = header
+    current_items: List[Tuple[int, JobPosting]] = []
     chunk_index = 1
     total_jobs = len(jobs)
 
@@ -208,12 +286,14 @@ def format_digest_chunks(
         needed_footer = final_footer if idx == total_jobs else standard_footer
         if len(current_chunk) + len(item_str) + len(needed_footer) > 3800:
             current_chunk += standard_footer
-            chunks.append(current_chunk)
+            chunks.append((current_chunk, current_items))
             chunk_index += 1
             current_chunk = t("digest_part_header", lang, part=str(chunk_index)) + item_str
+            current_items = [(idx, job)]
         else:
             current_chunk += item_str
+            current_items.append((idx, job))
 
     current_chunk += final_footer
-    chunks.append(current_chunk)
+    chunks.append((current_chunk, current_items))
     return chunks

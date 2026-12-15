@@ -146,6 +146,18 @@ _UK: Dict[str, str] = {
     "fit_verdict_stretch": "на межі",
     "fit_verdict_gap": "не вистачає",
     "fit_have_none": "—",
+    # Feedback buttons on WOW alerts and digest items (labels only; the bot's own replies are English).
+    "fb_up": "👍",
+    "fb_down": "👎",
+    "fb_item": "#{n} {label}",
+    "fb_chosen": "{label} ✓",
+    "fb_chosen_reason": "{label} · {reason} ✓",
+    "fb_reason_wrong_role": "Не та роль",
+    "fb_reason_location": "Локація",
+    "fb_reason_language": "Мова",
+    "fb_reason_seniority": "Рівень посади",
+    "fb_reason_requirements": "Завеликі вимоги",
+    "fb_reason_other": "Інше (відповідайте, чому)",
 }
 
 _EN: Dict[str, str] = {
@@ -274,6 +286,18 @@ _EN: Dict[str, str] = {
     "fit_verdict_stretch": "stretch",
     "fit_verdict_gap": "gap",
     "fit_have_none": "—",
+    # Feedback buttons on WOW alerts and digest items (labels only; the bot's own replies are English).
+    "fb_up": "👍",
+    "fb_down": "👎",
+    "fb_item": "#{n} {label}",
+    "fb_chosen": "{label} ✓",
+    "fb_chosen_reason": "{label} · {reason} ✓",
+    "fb_reason_wrong_role": "Wrong role",
+    "fb_reason_location": "Location",
+    "fb_reason_language": "Language",
+    "fb_reason_seniority": "Seniority",
+    "fb_reason_requirements": "Requirements too far",
+    "fb_reason_other": "Other (reply with why)",
 }
 
 TABLES: Dict[str, Dict[str, str]] = {"en": _EN, "uk": _UK}
@@ -356,6 +380,17 @@ REQUIRED_PLACEHOLDERS: Dict[str, FrozenSet[str]] = {
     "fit_verdict_stretch": frozenset(),
     "fit_verdict_gap": frozenset(),
     "fit_have_none": frozenset(),
+    "fb_up": frozenset(),
+    "fb_down": frozenset(),
+    "fb_item": frozenset({"n", "label"}),
+    "fb_chosen": frozenset({"label"}),
+    "fb_chosen_reason": frozenset({"label", "reason"}),
+    "fb_reason_wrong_role": frozenset(),
+    "fb_reason_location": frozenset(),
+    "fb_reason_language": frozenset(),
+    "fb_reason_seniority": frozenset(),
+    "fb_reason_requirements": frozenset(),
+    "fb_reason_other": frozenset(),
 }
 
 # Ukrainian names of the languages in ``src.evaluator.rubric.LANGUAGE_NAMES`` (same codes; a test keeps them in
