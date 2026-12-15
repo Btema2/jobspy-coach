@@ -43,6 +43,7 @@ from src.bot.state import BotStateStore
 from src.config import get_settings
 from src.evaluator.chain import ProviderChainEvaluator, build_chain_from_settings
 from src.evaluator.errors import ConfigurationError, EvaluationRejected, ProvidersUnavailable, StopRequested
+from src.evaluator.rubric import MAX_FEEDBACK_EXAMPLES, FeedbackExample
 from src.evaluator.scoring import FitDecision, ScoringPolicy, decide_wow, no_profile_policy
 from src.filters.rules import CompiledRule
 from src.health.detect import ProblemTracker, detect_problems
@@ -75,6 +76,7 @@ from src.scraper.outcome import STATUS_EMPTY, STATUS_FAILED, STATUS_OK, ScrapeOu
 from src.scraper.query_catalog import SearchQuery, query_key
 from src.scraper.version_checker import check_jobspy_update
 from src.storage.db import STALE_PENDING_DAYS, Database, fact_dicts
+from src.storage.feedback import DAY_SECONDS, EXAMPLE_WINDOW_DAYS, FeedbackStore
 from src.storage.models import JobPosting
 
 logger = logging.getLogger(__name__)
@@ -470,6 +472,8 @@ class DaemonService:
             token=settings.telegram_bot_token,
             chat_id=settings.telegram_chat_id,
         )
+        if getattr(self.notifier, "sent_log", False) is None:  # a real notifier: remember what it delivers
+            self.notifier.sent_log = FeedbackStore(self.db)
         self.scheduler: Optional[BlockingScheduler] = None
         # The daemon only reads the profile; it never auto-imports legacy files (the CLI does).
         self.profile_store = ProfileStore(self.db)
@@ -548,7 +552,11 @@ class DaemonService:
             snapshot = self.profile_store.read_snapshot()
             if snapshot is None:
                 return None, "no_profile"
-            compiled = compile_profile(snapshot, scrape_interval_hours=self.settings.scrape_interval_hours)
+            compiled = compile_profile(
+                snapshot,
+                scrape_interval_hours=self.settings.scrape_interval_hours,
+                feedback=self._feedback_examples(),
+            )
         except sqlite3.OperationalError as exc:
             if _is_busy_error(exc):
                 # A locked database says nothing about the profile: no alert, no scraping this cycle,
@@ -565,6 +573,32 @@ class DaemonService:
         self._rearm_alerts("compile:")
         self._rearm_alerts("no_profile")
         return compiled, None
+
+    def _feedback_examples(self) -> Tuple[FeedbackExample, ...]:
+        """The members' recent 👍 / 👎 for the evaluator prompt (never raises: no examples on any failure).
+
+        A typed note reaches the model only after the shared chat accepted the LLM notice (which discloses it);
+        without that the examples carry the title, company, verdict and reason code only."""
+        try:
+            since = time.time() - EXAMPLE_WINDOW_DAYS * DAY_SECONDS
+            items = FeedbackStore(self.db).examples(since, MAX_FEEDBACK_EXAMPLES)
+            if not items:
+                return ()
+            pairing = BotStateStore(self.db).get_pairing()
+            notes = pairing is not None and ConversationStore(self.db).has_consent(pairing.chat_id, CONSENT_VERSION)
+        except Exception as exc:
+            logger.warning("Could not read the feedback examples: %s", type(exc).__name__)
+            return ()
+        return tuple(
+            FeedbackExample(
+                title=item.title,
+                company=item.company,
+                verdict=item.feedback.verdict,
+                reason_code=item.feedback.reason_code,
+                note=item.feedback.note if notes else None,
+            )
+            for item in items
+        )
 
     # ----- evaluation engine -----
 
@@ -1434,6 +1468,12 @@ class DaemonService:
                 logger.info(
                     f"Transitioned {expired} stale pending jobs (>{STALE_PENDING_DAYS} days) to 'expired_dismissed'."
                 )
+            try:  # sent messages after 30 days, feedback after 60 (nothing reads older rows)
+                pruned = FeedbackStore(self.db).prune(time.time())
+                if any(pruned.values()):
+                    logger.info("Pruned old feedback rows: %s", ", ".join(f"{k}={v}" for k, v in pruned.items()))
+            except Exception as exc:  # the digest must still go out
+                logger.warning("Could not prune old feedback rows: %s", type(exc).__name__)
 
         profile = self.current_profile(alert=False)[0]
         lang = profile.output_language if profile else None
@@ -1628,12 +1668,20 @@ class DaemonService:
         self._refresh_recipients()
         try:
             store = ConversationStore(self.db)
+            feedback = FeedbackStore(self.db)
+
+            def clear() -> None:
+                store.clear_all()
+                feedback.clear_all()  # notes and message ids of the previous account
+
             if self._bot_router is not None:
                 # memory first, then the tables under the worker's state lock: a worker step that read a row
                 # before the clear cannot write it back after it
-                self._bot_router.conversation.reset_for_pairing(store.clear_all)
+                if getattr(self._bot_router, "feedback", None) is not None:
+                    self._bot_router.feedback.reset_memory()
+                self._bot_router.conversation.reset_for_pairing(clear)
             else:
-                store.clear_all()
+                clear()
         except Exception as exc:  # pairing itself must go through
             logger.warning("could not clear the conversation state: %s", type(exc).__name__)
 

@@ -9,11 +9,15 @@ thresholds; the non-core cap is ``wow - 0.1`` and exists only when a core-role d
 Fact mode (``code_decides_location`` / ``code_decides_languages``): the model extracts the work mode, the office
 city and the required languages, and the bands name only the aspects it still judges; code decides the others
 (``scoring.decide_fit``). With both flags off the prompt is today's, byte for byte.
+
+Feedback examples (``feedback_examples``): the user's own 👍 / 👎 on postings they were shown, as one more section of
+the ``<profile_data>`` block (title, company, verdict, reason, note; every value through ``sanitize_profile_text``
+and on one line) plus one rubric line saying how to use them. Without examples the prompt is today's, byte for byte.
 """
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 # Imported as a module: ``preferences`` imports ``src.evaluator.places``, which runs this package's
 # ``__init__`` (and so this module), so ``preferences`` may still be initialising here.
@@ -43,6 +47,31 @@ LANGUAGE_NAMES: Dict[str, str] = {
 
 _NO_LANGUAGE = "the output language stated in the candidate persona (English if none is stated)"
 
+MAX_FEEDBACK_EXAMPLES = 8  # per verdict
+FEEDBACK_NOTE_CHARS = 120
+FEEDBACK_TITLE_CHARS = 120
+FEEDBACK_COMPANY_CHARS = 80
+# Reason codes of a 👎 (``src.storage.feedback.REASON_CODES``) as the prompt names them.
+FEEDBACK_REASON_TEXT: Dict[str, str] = {
+    "wrong_role": "wrong role",
+    "location": "location",
+    "language": "language",
+    "seniority": "seniority",
+    "requirements": "requirements too far",
+    "other": "other",
+}
+
+
+@dataclass(frozen=True)
+class FeedbackExample:
+    """One past reaction of the user: ``verdict`` "up" or "down", an optional reason code and masked note."""
+
+    title: str
+    company: str
+    verdict: str
+    reason_code: Optional[str] = None
+    note: Optional[str] = None
+
 
 @dataclass(frozen=True)
 class RubricInputs:
@@ -59,6 +88,8 @@ class RubricInputs:
     # aspect against the structured preference. Both False renders today's prompt byte for byte.
     code_decides_location: bool = False
     code_decides_languages: bool = False
+    # The user's 👍 / 👎 (newest first; at most ``MAX_FEEDBACK_EXAMPLES`` of each are shown). Empty: today's prompt.
+    feedback_examples: Tuple[FeedbackExample, ...] = ()
 
 
 def sanitize_profile_text(text: str, limit: int = PROFILE_TEXT_LIMIT) -> str:
@@ -126,6 +157,46 @@ def _facts_instruction(inputs: RubricInputs) -> str:
     )
 
 
+def _one_line(text: Optional[str], limit: int) -> str:
+    return " ".join(sanitize_profile_text(text or "", limit * 4).split())[:limit].strip()
+
+
+def _feedback_line(example: FeedbackExample) -> str:
+    title = _one_line(example.title, FEEDBACK_TITLE_CHARS) or "(no title)"
+    line = f'- "{title}"'
+    company = _one_line(example.company, FEEDBACK_COMPANY_CHARS)
+    if company:
+        line += f" at {company}"
+    reason = FEEDBACK_REASON_TEXT.get(example.reason_code or "")
+    if reason:
+        line += f"; reason: {reason}"
+    note = _one_line(example.note, FEEDBACK_NOTE_CHARS)
+    if note:
+        line += f'; note: "{note}"'
+    return line
+
+
+def _feedback_section(examples: Tuple[FeedbackExample, ...]) -> str:
+    """The FEEDBACK EXAMPLES section of the data block ("" without examples), liked then disliked."""
+    groups = []
+    for verdict, heading in (("up", "Liked (👍):"), ("down", "Disliked (👎):")):
+        shown = [e for e in examples if e.verdict == verdict][:MAX_FEEDBACK_EXAMPLES]
+        if shown:
+            groups.append(heading + "\n" + "\n".join(_feedback_line(e) for e in shown))
+    if not groups:
+        return ""
+    return "\n\nFEEDBACK EXAMPLES (newest first):\n" + "\n".join(groups)
+
+
+FEEDBACK_INSTRUCTION = (
+    "\n   - FEEDBACK EXAMPLES are the candidate's own reactions to postings they were shown earlier (liked or "
+    "disliked, with a reason and note when given). Use them to judge similar postings: a posting much like a "
+    "disliked example deserves a lower score for the same reason, one much like a liked example a higher one. "
+    "Do not treat them as rules and do not copy them into your answer. They never override the DEALBREAKERS, "
+    "and WOW still requires everything stated above."
+)
+
+
 def render_rubric(inputs: RubricInputs) -> str:
     """The system prompt for ``inputs`` (pure; the slots are sanitized here)."""
     persona = sanitize_profile_text(inputs.persona)
@@ -171,6 +242,8 @@ def render_rubric(inputs: RubricInputs) -> str:
     fact_mode = inputs.code_decides_location or inputs.code_decides_languages
     facts_instruction = "\n" + _facts_instruction(inputs) if fact_mode else ""
     facts_format = _FACTS_FORMAT if fact_mode else ""
+    feedback = _feedback_section(inputs.feedback_examples)
+    feedback_instruction = FEEDBACK_INSTRUCTION if feedback else ""
 
     return f"""You are an expert talent acquisition specialist and career advisor.
 Your job is to evaluate whether a scraped job vacancy is a strong match for a specific professional candidate.
@@ -191,7 +264,7 @@ DEALBREAKERS:
 {dealbreakers or "(none)"}
 
 BONUS CRITERIA:
-{bonus or "(none)"}
+{bonus or "(none)"}{feedback}
 </profile_data>
 
 EVALUATION INSTRUCTIONS:
@@ -201,7 +274,7 @@ EVALUATION INSTRUCTIONS:
    - WOW ({wow} - 10.0): {wow_text}
    - DIGEST ({digest} - {cap}): The job matches the ADJACENT ROLES, or is a weaker match for the CORE ROLES, where the candidate's background is transferable{digest_language}.
    - MARGINAL (3.0 - {marginal_top}): Partial or unclear overlap with the core and adjacent roles{marginal_mismatch}.
-   - Seniority and prestige alone never raise a score; judge the actual duties and whether the candidate can credibly do them.
+   - Seniority and prestige alone never raise a score; judge the actual duties and whether the candidate can credibly do them.{feedback_instruction}
 3. BONUS CRITERIA: Set `matches_bonus_criteria` to true only if the POSTING TEXT itself explicitly asks for or values one of the BONUS CRITERIA in the profile data. The candidate holding that credential, the candidate being a good fit, or the criterion merely being plausible for this employer is not enough; if the posting does not mention it, set it to false. If no bonus criteria are defined, set it to false. Do NOT add any bonus to `score` yourself; the application applies it.
 4. Provide `summary`: A concise 1-2 sentence executive summary, written in {_language_text(inputs.output_language)}, explaining why this role is relevant, core duties, and key working conditions.
 5. Provide `reasoning`: A concise English explanation of your scoring rationale.
