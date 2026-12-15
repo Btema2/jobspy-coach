@@ -50,10 +50,52 @@ HOME_REGION_DIGESTS = {
     "9fbaf5bf9f7b720a51130d616c21bb12447b6e3e69bd023638700b05ff2aed5d",
     "dd2eebf09670f97b4af9086aa1993147033fcdc526c9645ec349b2f47eaec164",
 }
+# The same places in Cyrillic (Ukrainian and Russian): the capital's noun cases and adjective forms, then the
+# region's noun and adjective forms, lower case.
+HOME_REGION_DIGESTS |= {
+    "f4b1d8957f0fba943abdc09a1339e3d802df64d220afda43b96ea1b6ffa2dadc",
+    "c18b8d0e3f7e90d71e7cb292453ff9b773fd5e01858885bb4bfb26f165fbc539",
+    "cadb9b4432d6fa20a66c6ae6d8d63c977f205b512f247ecc5311e580c1c272e9",
+    "2450fb91ede273378facd67ec685a689cd811af0483af5cb689c4f98868919c2",
+    "694e3b00da1547e3fe5465af0a84e6c29bf32bbda7aadecda44516d9b09af4f1",
+    "67e26deba984786b9a3ebe04eae592a64869692869bfdd3064505208eb598ef5",
+    "d678eb330d84d9b382d03a2624f37f65ee06d4ec2db072d0e19653eac85b790c",
+    "0d79f17f79e8d6f8031b293c941e41c6501675128e254c99190c2171efc2dd7b",
+    "6cd4e59e2b7936527257d2d761d90fc70cd0e113e562865becee9b9c919c740a",
+    "d3a024434f494be24358234d76240bd3d80f682ea776087cd9a9da7278e1ede0",
+    "4295909ca512256a76fab67b266d255ef4f3a2dcae83d2ac1c20ee6444552012",
+    "c833a18b8cdb7f3ebb4541c97f699304de21918d1433787e7e95bb6c2758782c",
+    "4e8d143aeb3c5b3fc3c6f81eee271c151d3ed5069a89c5a6629da760273b0404",
+    "fe25dc6c06729ef094134227e04650cdcf06d0cd25e5058829ded511d0e0579e",
+    "06e9d8b47035926d4c4d831b9bf01a59c993ef0f5c733a6de5caf7361f18b741",
+    "14f5bf90d2897235e337d4ddeda4c039b970e362774380718669e82a7d0aae81",
+    "326741f9c93b73dd1a6cca49ba387a87f40a5eb17c5063e531bcaa799361f5e6",
+    "3c4a98cadf48a12955d8c5424973209c288f6213fb0033a11a221f074784b9ff",
+    "5d8c9168b408417680ae868326aed4f95bb33eab8bfaaf607a3f53e31dbfdab0",
+    "daec06f46296a693a679915e5876e09f7cedc9ba0370e35d26c31857ebf69e29",
+    "0a11ce66e19a721f93e418950f747f9adfda5fc67e41a76e3602bbf7b41dd73f",
+    "8ee3bfd78f592237d70cd5f6a12a908e4b042cb8827cd9e9cba0b861d51bbdff",
+    "80cd031bad37c67b702512148d94e15ab6f25189d90c521d2c91dc718b7e3a51",
+    "de2de5bc2b9c6b36dfb9d3c02871724a5798840c956c887a82c78fee5e5bf391",
+    "11b0415c5855b9719755de285b97ad64c5331cfc85e643de6b7242e220ce4e04",
+    "543af65a383223d2974fdf99854066c530eb7bbf31af189e3f5d3c1084030098",
+    "e2da503b378e6d03fc720cd6397baa0a21b53e546c909a8eb76c8984f07ed044",
+    "9dd5a44f3161c8c3c065395b7d6fb1c6b66c143bd9206cbb5d7ecf3d77e316df",
+}
+# Letters of any script (no digits, no underscore), so a non-Latin spelling is one token too.
+_WORD_RE = re.compile(r"[^\W\d_]+")
 
 
 def _token_digests(text: str) -> set:
-    return {hashlib.sha256(t.lower().encode("utf-8")).hexdigest() for t in re.findall(r"[A-Za-z]+", text)}
+    return {hashlib.sha256(t.lower().encode("utf-8")).hexdigest() for t in _WORD_RE.findall(text)}
+
+
+def test_token_digests_read_words_of_any_script():
+    def digest(word: str) -> str:
+        return hashlib.sha256(word.encode("utf-8")).hexdigest()
+
+    assert _token_digests("Робота в Лісабоні.") == {digest("робота"), digest("в"), digest("лісабоні")}
+    assert _token_digests("Lisbon_2026, PORTO") == {digest("lisbon"), digest("porto")}
 
 
 def test_env_example_has_neutral_timezone():

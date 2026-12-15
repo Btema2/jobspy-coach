@@ -140,9 +140,9 @@ def test_database_pending_digest_jobs(tmp_path: Path):
         eval_result=JobEvaluationResult(
             score=8.0,
             is_wow=False,
-            summary="Робота в Варшаві.",
+            summary="Робота в Лісабоні.",
             reasoning="Good",
-            language_requirements=["Polish"],
+            language_requirements=["Portuguese"],
             pros=[],
             cons=[],
         ),
