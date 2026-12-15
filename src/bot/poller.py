@@ -234,8 +234,7 @@ class BotPoller:
                 messages = self._router.handle(update)
         except Exception as exc:  # never include the message: it can hold user text
             logger.error("handler failed on update %d: %s", update.update_id, type(exc).__name__)
-            if self_answer:  # the handler may not have reached its own answer
-                self._answer(update)
+            # (a self-answering handler answers in its own ``finally``, failure or not)
             messages = [OutgoingMessage(ERROR_REPLY)]
         self._send(update.chat_id, messages)
 

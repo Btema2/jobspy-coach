@@ -611,7 +611,7 @@ def test_english_alert_strings():
 def test_notifier_forwards_lang_to_wow_alert_and_digest(monkeypatch):
     notifier = TelegramNotifier(token="fake-token", chat_id="12345")
     sent = []
-    monkeypatch.setattr(notifier, "deliver", lambda text, reply_markup=None: sent.append(text) or [("12345", None)])
+    monkeypatch.setattr(notifier, "deliver", lambda text, reply_markup=None, on_copy=None: sent.append(text) or [("12345", None)])
     monkeypatch.setattr("time.sleep", MagicMock())
     job = _legacy_jobs(1)[0]
 
@@ -642,7 +642,7 @@ def test_send_daily_digest_records_the_planned_message_count(monkeypatch):
         for i in range(10)
     ]
     results = iter([True, False, False, False, False, False])
-    monkeypatch.setattr(notifier, "deliver", lambda text, reply_markup=None: [("1", None)] if next(results) else [])
+    monkeypatch.setattr(notifier, "deliver", lambda text, reply_markup=None, on_copy=None: [("1", None)] if next(results) else [])
     sent = notifier.send_daily_digest(jobs, "15.10.2026")
     planned = len(format_digest_chunks(jobs, date_str="15.10.2026"))
     assert planned >= 2

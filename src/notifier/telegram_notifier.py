@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 import httpx
 
 from src.logging_config import redact_secrets
@@ -83,8 +83,16 @@ class TelegramNotifier:
         """Send to the alert chat and to every further member; True when at least one of them got it."""
         return bool(self.deliver(html_text, reply_markup))
 
-    def deliver(self, html_text: str, reply_markup: Optional[Dict[str, Any]] = None) -> List[Delivery]:
-        """Like ``send_message``, but the copies that were delivered: ``(chat id, message id)`` each."""
+    def deliver(
+        self,
+        html_text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        on_copy: Optional[Callable[[Delivery], None]] = None,
+    ) -> List[Delivery]:
+        """Like ``send_message``, but the copies that were delivered: ``(chat id, message id)`` each.
+
+        ``on_copy`` runs right after each delivered copy, before the next member's is sent, so a reply to the
+        first copy finds it recorded even while later copies wait out a 429."""
         if not self.token or not self.chat_id:
             logger.warning("Telegram Bot Token or Chat ID not configured. Skipping notification.")
             return []
@@ -93,22 +101,31 @@ class TelegramNotifier:
             ok, message_id = self._send_one(chat, html_text, reply_markup)
             if ok:
                 delivered.append((chat, message_id))
+                if on_copy is not None:
+                    on_copy((chat, message_id))
             elif index > 0:  # the chat id is private: the member's position only
                 logger.warning("Telegram notification not delivered to member %d", index + 1)
         return delivered
 
-    def _record(self, deliveries: Sequence[Delivery], items: Sequence[Tuple[int, int]], kind: str) -> None:
-        """Remember the delivered copies (best effort: a failure never undoes a delivery; logged by type)."""
-        if self.sent_log is None or not items:
-            return
-        now = time.time()
-        for chat, message_id in deliveries:
+    def _recorder(
+        self, items: Sequence[Tuple[int, int]], kind: str
+    ) -> Optional[Callable[[Delivery], None]]:
+        """An ``on_copy`` that remembers one delivered copy (best effort: a failure never undoes a delivery and
+        is logged by type name); None when nothing is to be recorded."""
+        log = self.sent_log
+        if log is None or not items:
+            return None
+
+        def record(delivery: Delivery) -> None:
+            chat, message_id = delivery
             if message_id is None:
-                continue
+                return
             try:
-                self.sent_log.record_sent(int(chat), message_id, items, kind, now)
+                log.record_sent(int(chat), message_id, items, kind, time.time())
             except Exception as exc:
                 logger.warning("Could not record a sent %s message: %s", kind, type(exc).__name__)
+
+        return record
 
     def _send_one(
         self, chat_id: str, html_text: str, reply_markup: Optional[Dict[str, Any]]
@@ -167,10 +184,8 @@ class TelegramNotifier:
 
     def send_wow_alert(self, job: JobPosting, lang: Optional[str] = None) -> bool:
         text, markup = format_wow_alert(job, lang=lang)
-        deliveries = self.deliver(text, reply_markup=markup)
-        if job.id is not None:
-            self._record(deliveries, [(1, job.id)], "wow")
-        return bool(deliveries)
+        record = self._recorder([(1, job.id)] if job.id is not None else [], "wow")
+        return bool(self.deliver(text, reply_markup=markup, on_copy=record))
 
     def send_daily_digest(
         self,
@@ -191,10 +206,9 @@ class TelegramNotifier:
         sent_count = 0
         for chunk, shown in messages:
             items = [(item_no, job.id) for item_no, job in shown if job.id is not None]
-            deliveries = self.deliver(chunk, reply_markup=digest_markup(items, lang))
-            if deliveries:
+            record = self._recorder(items, "digest")
+            if self.deliver(chunk, reply_markup=digest_markup(items, lang), on_copy=record):
                 sent_count += 1
-                self._record(deliveries, items, "digest")
             # Respect 1 msg/sec pacing
             time.sleep(1.0)
         return sent_count

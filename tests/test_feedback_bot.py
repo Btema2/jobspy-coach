@@ -607,16 +607,116 @@ def test_feedback_summary_and_clear(tmp_path):
         h.finish()
 
 
-def test_feedback_shows_a_pending_feedback_proposal(tmp_path):
+def test_feedback_shows_a_pending_feedback_proposal_and_tracks_its_buttons(tmp_path):
     h = Harness(tmp_path).start()
     try:
         ConversationStore(h.db).put_pending(
-            PendingChange(USER, "abcdef12", h.version(), "feedback", "[]", None, time.time())
+            PendingChange(USER, "abcdef12", h.version(), "feedback", "[]", 4242, time.time())
         )
         h.send(message_update(uid(), "/feedback"))
         h.wait_text(lambda t: "A proposal based on 👎 feedback is waiting" in t)
         call = next(c for c in h.telegram.fake.calls("sendMessage") if "proposal based on" in c["text"])
         assert data(call["reply_markup"]) == [f"pc:abcdef12:{h.version()}:a", f"pc:abcdef12:{h.version()}:c"]
+        new_id = h.telegram.fake.sent_ids[-1]
+        assert wait_for(lambda: ConversationStore(h.db).get_pending(USER).message_id == new_id)
+        assert wait_for(lambda: any(e["message_id"] == 4242 and "reply_markup" not in e for e in h.telegram.edits()))
+    finally:
+        h.finish()
+
+
+# --- review fixes -----------------------------------------------------------------------------------------
+
+
+def test_a_feedback_proposal_never_replaces_an_interview_draft(tmp_path, quiet_httpx):
+    nim = ScriptedLLM()
+    h = Harness(tmp_path, nim=nim).start()
+    try:
+        ConversationStore(h.db).put_pending(
+            PendingChange(USER, "abcdef12", h.version(), "onboarding", "[]", None, time.time())
+        )
+        for job in h.jobs:
+            h.send(*_down(h, job, "seniority"))
+        h.wait_toasts(6)
+        assert wait_for(lambda: FeedbackStore(h.db).claim_ask("seniority", time.time()))  # released
+        assert nim.requests == []
+        assert ConversationStore(h.db).get_pending(USER).change_id == "abcdef12"
+        assert conv.SUPERSEDED_REPLY not in h.telegram.texts()
+    finally:
+        h.finish()
+
+
+def test_cancel_releases_a_queued_feedback_proposal_and_keeps_queued_readings(tmp_path):
+    from src.bot.conversation import FeedbackDraft
+
+    h = Harness(tmp_path)  # not started: the queue stays as it is
+    service = h.router.conversation
+    done = []
+    assert service.queue_task(USER, lambda: None)
+    assert service.queue_feedback_proposal(USER, FeedbackDraft(["x"], "<b>h</b>", done.append))
+    replies = service.on_cancel(_cancel_update())
+    assert done == [False]
+    assert [b.action for b in service._buffers] == ["task"]
+    assert replies[0].text == conv.NOTHING_TO_CANCEL_REPLY  # neither counts as something of the user's to cancel
+    service.reset_memory()  # a new pairing: the readings of the old account go too
+    assert service._buffers == []
+
+
+def _cancel_update():
+    from src.bot.updates import parse_update
+
+    return parse_update(message_update(uid(), "/cancel"))
+
+
+def test_a_failing_feedback_handler_answers_the_press_once(tmp_path, monkeypatch):
+    import sqlite3
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(FeedbackStore, "save", locked)
+    h = Harness(tmp_path).start()
+    try:
+        h.send(press(h, f"fb:{h.jobs[0]}:up"))
+        h.send(message_update(uid(), "/help"))
+        assert wait_for(lambda: any("/feedback" in t for t in h.telegram.texts()))
+        assert len(h.telegram.toasts()) == 1
+    finally:
+        h.finish()
+
+
+def test_a_button_pressed_while_the_model_reads_the_reply_wins(tmp_path, quiet_httpx):
+    release = threading.Event()
+
+    def slow(request):
+        assert release.wait(5)
+        return _reading("down", "wrong_role", "too far away")
+
+    nim = ScriptedLLM(slow)
+    h = Harness(tmp_path, nim=nim).start()
+    try:
+        job = h.jobs[0]
+        h.send(reply("not for me, too far away", WOW_MSG))
+        assert wait_for(lambda: len(nim.requests) == 1)
+        h.send(press(h, f"fb:{job}:down"), press(h, f"fr:{job}:location"))
+        h.wait_toasts(2)
+        release.set()
+        assert h.wait_text(lambda t: t.startswith("Noted")) == "Noted: 👎 Location — “too far away”."
+        saved = h.feedback.get(job, USER)
+        assert (saved.reason_code, saved.note) == ("location", "too far away")
+    finally:
+        release.set()
+        h.finish()
+
+
+def test_a_number_that_is_not_on_the_digest_message(tmp_path):
+    h = Harness(tmp_path, jobs=4).start()
+    try:
+        h.feedback.record_sent(USER, 7003, [(6, h.jobs[3])], "digest", time.time())
+        h.send(reply("#4 too junior", 7003))
+        h.wait_text(lambda t: t == "This message shows #6; reply to the message with #4.")
+        assert h.feedback.get(h.jobs[3], USER) is None
+        h.send(reply("3 years asked, too junior, no", 7003))  # a bare number is text
+        assert h.wait_text(lambda t: t.startswith("Noted")) == "Noted #6: 👎 — “3 years asked, too junior, no”."
     finally:
         h.finish()
 

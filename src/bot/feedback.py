@@ -33,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.bot.conversation_store import ConversationStore
 from src.bot.privacy import mask_all
-from src.bot.render import esc
+from src.bot.render import chunk_html, esc
 from src.bot.updates import OutgoingMessage, Update
 from src.notifier.templates import (
     FEEDBACK_PREFIX,
@@ -95,6 +95,8 @@ _TITLE_CHARS = 120
 
 # ``#2 ...``, ``2. ...``, ``2) ...``, ``2: ...`` or a bare ``2`` (never ``2.5`` or ``10k``).
 _ITEM_RE = re.compile(r"\s*(?:#\s*(\d{1,3})|(\d{1,3})(?:\s*[.):](?!\d)|(?=\s|$)))\s*")
+# The forms that can only be an item number (a bare "3 years ..." may be text).
+_EXPLICIT_ITEM_RE = re.compile(r"\s*(?:#\s*\d{1,3}|\d{1,3}\s*[.):](?!\d))")
 _WORD_RE = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?")
 _UP_WORDS = frozenset({
     "good", "great", "like", "love", "nice", "perfect", "excellent", "interesting", "awesome", "yes", "more",
@@ -436,6 +438,11 @@ class FeedbackService:
         jobs = {i.item_no: i.job_id for i in items}
         digest = items[0].kind == "digest"
         number, rest = parse_item_number(text)
+        if number is not None and number not in jobs:
+            if digest and _EXPLICIT_ITEM_RE.match(text):  # "#4 ..." on a message that does not show #4
+                shown = ", ".join(f"#{n}" for n in sorted(jobs))
+                return [OutgoingMessage(f"This message shows {shown}; reply to the message with #{number}.")]
+            number, rest = None, text  # a bare number not on the message ("3 years ...") is part of the text
         if len(jobs) == 1:
             item_no, job_id = next(iter(jobs.items()))
             if number is not None and number == item_no and digest:
@@ -455,7 +462,7 @@ class FeedbackService:
         masked = masked.strip()[:MAX_REPLY_CHARS]
         if masked and self._conversation is not None and self._conversation.llm_ready(owner_chat):
             task = functools.partial(
-                self._read_on_worker, owner_chat, user_id, chat, message_id, job_id, item_no, masked
+                self._read_on_worker, owner_chat, user_id, chat, message_id, job_id, item_no, masked, self._clock()
             )
             if self._conversation.queue_task(owner_chat, task):
                 return []
@@ -464,7 +471,7 @@ class FeedbackService:
 
     def _read_on_worker(
         self, owner_chat: int, user_id: int, chat: int, message_id: int, job_id: int, item_no: Optional[int],
-        masked: str,
+        masked: str, received: float,
     ) -> None:
         reading = None
         llm = getattr(self._ctx, "chat_llm", None)
@@ -473,14 +480,29 @@ class FeedbackService:
         if reading is None or (reading.verdict is None and verdict_from_words(masked) is not None):
             words = read_with_words(masked)
             reading = words if reading is None else Reading(words.verdict, None, reading.note or words.note)
-        messages = self._apply(self._w, owner_chat, user_id, chat, message_id, job_id, item_no, reading, worker=True)
+        messages = self._apply(
+            self._w, owner_chat, user_id, chat, message_id, job_id, item_no, reading, worker=True, received=received
+        )
         for message in messages:
             self._client.send_message(owner_chat, message.text, message.reply_markup)
 
     def _apply(
         self, stores: _Stores, owner_chat: int, user_id: int, chat: int, message_id: int, job_id: int,
-        item_no: Optional[int], reading: Reading, *, worker: bool,
+        item_no: Optional[int], reading: Reading, *, worker: bool, received: Optional[float] = None,
     ) -> List[OutgoingMessage]:
+        """Save a reading. ``received``: when the reply arrived (a reading done on the worker); a button pressed
+        for the job since then wins over the slower reading, which then adds only its note."""
+        if received is not None:
+            try:
+                current = stores.feedback.get(job_id, user_id)
+                if current is not None and current.created_at > received:
+                    if reading.note and not current.note:
+                        _, current = stores.feedback.save(
+                            job_id, user_id, current.verdict, self._clock(), note=reading.note
+                        )
+                    return [OutgoingMessage(noted_line(current, item_no))]
+            except sqlite3.IntegrityError:
+                return [OutgoingMessage(JOB_GONE)]
         if reading.verdict is None:
             if reading.note:
                 self._hold_note(user_id, job_id, reading.note)
@@ -547,7 +569,6 @@ class FeedbackService:
             lines = [NO_FEEDBACK_REPLY]
         else:
             lines = _summary_lines(counts, recent)
-        markup = None
         pending = self._p.conversation.get_pending(update.chat_id) if update.chat_id is not None else None
         if pending is not None and pending.mode == "feedback":
             lines += ["", "A proposal based on 👎 feedback is waiting:"]
@@ -556,7 +577,25 @@ class FeedbackService:
                 [{"text": "Confirm", "callback_data": f"{data}:a"}],
                 [{"text": "Cancel", "callback_data": f"{data}:c"}],
             ]}
-        return [OutgoingMessage("\n".join(lines), markup)]
+            return self._send_proposal_buttons(update.chat_id, "\n".join(lines), markup, pending)
+        return [OutgoingMessage("\n".join(lines))]
+
+    def _send_proposal_buttons(self, chat_id: int, text: str, markup: dict, pending: Any) -> List[OutgoingMessage]:
+        """Send the summary with the proposal's buttons and make this message the tracked one: the buttons of the
+        earlier message are removed, and a Confirm or Cancel clears these (``pending_change.message_id``)."""
+        pieces = chunk_html(text)
+        last_id = None
+        for index, piece in enumerate(pieces):
+            last_id = self._client.send_message(chat_id, piece, markup if index == len(pieces) - 1 else None)
+        if last_id is None:
+            return []
+        try:
+            self._p.conversation.set_pending_message(chat_id, pending.change_id, last_id)
+            if pending.message_id is not None and pending.message_id != last_id:
+                self._client.edit_message_reply_markup(chat_id, pending.message_id)
+        except Exception as exc:
+            logger.warning("proposal buttons not moved: %s", type(exc).__name__)
+        return []
 
     def _ask_clear(self, update: Update) -> List[OutgoingMessage]:
         if update.user_id is None:

@@ -188,3 +188,19 @@ def test_a_recording_failure_never_breaks_the_send(store, caplog):
 
     assert _notifier(FakeApi(), Broken()).send_wow_alert(_job(1, job_id=7)) is True
     assert "RuntimeError" in caplog.text and "<SECRET TEXT>" not in caplog.text
+
+
+def test_each_copy_is_recorded_before_the_next_member_is_sent(store):
+    job_id = _saved(store, 1)
+    api = FakeApi()
+    seen_before_member = []
+    handler = api.handler
+
+    def checking(request):
+        if json.loads(request.content)["chat_id"] == str(MEMBER):
+            seen_before_member.append(store.lookup(OWNER, 501))
+        return handler(request)
+
+    api.handler = checking
+    assert _notifier(api, store).send_wow_alert(_job(1, job_id=job_id)) is True
+    assert seen_before_member == [[SentItem(1, job_id, "wow")]]  # a reply to the first copy already finds it

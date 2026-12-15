@@ -592,8 +592,9 @@ class ConversationService:
 
     def reset_memory(self) -> None:
         """Forget buffers, held text and any running result (unpair and a new pairing; the tables are cleared
-        separately by ``ConversationStore.clear_all``)."""
-        self._drop_memory()
+        separately by ``ConversationStore.clear_all``). Queued feedback readings go too: they belong to the
+        account that is forgotten."""
+        self._drop_memory(keep_tasks=False)
         self._context_chats.clear()
 
     def reset_for_pairing(self, clear: Callable[[], None]) -> None:
@@ -604,13 +605,19 @@ class ConversationService:
         with self._state_lock:
             clear()
 
-    def _drop_memory(self) -> bool:
+    def _drop_memory(self, keep_tasks: bool = True) -> bool:
+        """Forget the conversation's memory state; True when there was anything to forget.
+
+        Queued feedback readings (``task``) are not part of the conversation and stay queued (``keep_tasks``);
+        a queued feedback proposal is dropped and told (``on_done(False)``), so its weekly claim is released."""
         with self._cond:
             self._generation += 1  # a request already taken by the worker loses its result
             held, retry, cv = self._held, self._retry, self._cv
-            anything = bool(self._buffers) or held is not None or retry is not None or cv is not None \
-                or self._inflight
-            self._buffers.clear()
+            own = [b for b in self._buffers if b.action not in ("task", "feedback_proposal")]
+            drafts = [b.draft for b in self._buffers if b.action == "feedback_proposal" and b.draft is not None]
+            kept = [b for b in self._buffers if b.action == "task"] if keep_tasks else []
+            anything = bool(own) or held is not None or retry is not None or cv is not None or self._inflight
+            self._buffers[:] = kept
             self._held = None
             self._retry = None
             self._cv = None
@@ -623,6 +630,11 @@ class ConversationService:
             self._clear_buttons(retry.chat_id, retry.message_id)
         if cv is not None and cv.message_id is not None:
             self._clear_buttons(cv.chat_id, cv.message_id)
+        for draft in drafts:  # outside the locks: on_done writes to the database
+            try:
+                draft.on_done(False)
+            except Exception as exc:
+                logger.warning("a dropped feedback proposal was not released: %s", type(exc).__name__)
         return anything
 
     def on_callback(self, update: Update) -> List[OutgoingMessage]:
@@ -1342,8 +1354,11 @@ class ConversationService:
         asked = False
         try:
             state = self._wconv.get_state(chat_id).state
+            pending = self._wconv.get_pending(chat_id)
+            # never over an interview draft: storing it dropped the answers, so it cannot be drafted again
+            drafted = pending is not None and pending.mode in _INTERVIEW_PROPOSAL_MODES
             if self._translator is None or self._stale(work) or state in (STATE_CLARIFICATION, STATE_INTERVIEW) \
-                    or not self._wconv.has_consent(chat_id, CONSENT_VERSION):
+                    or drafted or not self._wconv.has_consent(chat_id, CONSENT_VERSION):
                 logger.info("feedback proposal %s skipped", request_id)
                 return
             snapshot = self._wprofiles.read_snapshot()
