@@ -440,11 +440,15 @@ def _required_language(fact: RequiredLanguageFact) -> RequiredLanguage:
 
 
 def facts_from_result(result: Any) -> Optional[JobFacts]:
-    """The facts of a validated model answer; None when it reported no work mode at all (then its office city
-    and language list are not facts either: a missing list must not pass every language check)."""
+    """The facts of a validated model answer; None when it had no ``work_mode`` key at all (the model ignored
+    the fact-mode instruction: then its office city and language list are not facts either, a missing list
+    must not pass every language check). An explicit null or an unreadable value is the model saying it does
+    not know: read as ``unknown``, the other facts are kept (``JobEvaluationResult.work_mode_reported``)."""
     mode = getattr(result, "work_mode", None)
     if mode is None:
-        return None
+        if not getattr(result, "work_mode_reported", False):
+            return None
+        mode = "unknown"
     languages = getattr(result, "required_languages", None) or []
     return JobFacts(
         work_mode=mode if mode in WORK_MODES else "unknown",

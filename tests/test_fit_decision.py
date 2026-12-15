@@ -406,10 +406,16 @@ def test_facts_from_result():
         "unknown", "Lisbon",
         (RequiredLanguage("en", "C1", True, "fluent English"), RequiredLanguage("de", None, False, "")),
     )
-    # no work mode at all: the answer carries no facts (never read as "unknown" with no languages)
+    # an explicit null is the model saying it does not know: read as "unknown", the other facts are kept
+    assert facts_from_result(JobEvaluationResult.model_validate({**answer, "work_mode": None})) == facts
+    assert facts_from_result(JobEvaluationResult.model_validate({**answer, "work_mode": 7})) == facts
+    # no work mode key at all: the answer carries no facts (never read as "unknown" with no languages)
     del answer["work_mode"]
     assert facts_from_result(JobEvaluationResult.model_validate(answer)) is None
-    assert facts_from_result(JobEvaluationResult.model_validate({**answer, "work_mode": None})) is None
+    built = JobEvaluationResult(score=7, summary="A short summary here.", reasoning="r", office_city="Lisbon")
+    assert facts_from_result(built) is None
+    built.work_mode = None  # set by the pipeline later: still not an answer that reported a work mode
+    assert facts_from_result(built) is None
 
 
 def test_facts_missing_fit():

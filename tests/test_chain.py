@@ -1082,6 +1082,24 @@ def test_fact_mode_answer_without_facts_and_only_languages_set():
     assert result.fit.check_location is True and result.fit.reject is False
 
 
+@pytest.mark.parametrize("work_mode", [None, "unknown", 42])
+def test_fact_mode_explicit_null_work_mode_is_unknown_and_keeps_the_languages(work_mode):
+    """Only an absent ``work_mode`` key means the model ignored the instruction; an explicit null (or a value
+    the schema cannot read) is the model saying it does not know: ``unknown``, with the other facts kept."""
+    policy = ScoringPolicy(
+        system_prompt="P", core_cap=8.4,
+        candidate_languages=(CandidateLanguage("en", "C1"), CandidateLanguage("es", "native")),
+    )
+    result = _evaluate(policy, make_job(location="Remote"), score=9.5, is_core_role=True, work_mode=work_mode,
+                       office_city="Munich", required_languages=[{"code": "de", "level": "C2"}])
+    assert result.work_mode == "unknown" and result.office_city == "Munich"
+    assert [(f.code, f.level) for f in result.required_languages] == [("de", "C2")]
+    assert result.language_verdict == "gap"
+    assert result.language_checks == [{"code": "de", "need": "C2", "have": None, "verdict": "gap"}]
+    assert result.score == 2.0 and result.reject_cause == "language"
+    assert result.location_reason is None  # facts present: not "facts missing"
+
+
 def test_fact_mode_work_mode_unknown_is_a_fact():
     result = _evaluate(LISBON_ONLY, make_job(location="Remote"), score=10.0, is_core_role=True, work_mode="unknown")
     assert result.work_mode == "unknown"

@@ -2,7 +2,7 @@ import math
 import re
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import AliasChoices, BaseModel, Field, OnErrorOmit, field_validator
+from pydantic import AliasChoices, BaseModel, Field, OnErrorOmit, PrivateAttr, field_validator, model_validator
 
 # Imported as a module (not ``from ... import name``): ``preferences`` imports ``src.evaluator.places``, which
 # runs this package's ``__init__``, so the module may still be initialising here; its functions are looked
@@ -113,6 +113,16 @@ class JobEvaluationResult(BaseModel):
     reject_cause: Optional[str] = None
     fit: Optional[Any] = Field(default=None, exclude=True, description="FitDecision for the daemon's WOW decision")
 
+    # Whether the validated input carried a ``work_mode`` key at all (null and unreadable values included),
+    # taken from ``model_fields_set`` at validation time, so a later assignment by the pipeline cannot change it.
+    _work_mode_reported: bool = PrivateAttr(default=False)
+
+    @property
+    def work_mode_reported(self) -> bool:
+        """The answer had a ``work_mode`` key: a null or unreadable value is the model saying it does not
+        know (``unknown``); only an absent key means it ignored the fact-mode instruction."""
+        return self._work_mode_reported
+
     @field_validator("score", mode="before")
     @classmethod
     def _clamp_score(cls, value: Any) -> Any:
@@ -164,3 +174,8 @@ class JobEvaluationResult(BaseModel):
         if not isinstance(value, list):
             return []
         return [item for item in value if isinstance(item, dict)]
+
+    @model_validator(mode="after")
+    def _note_work_mode_key(self) -> "JobEvaluationResult":
+        self._work_mode_reported = "work_mode" in self.model_fields_set
+        return self

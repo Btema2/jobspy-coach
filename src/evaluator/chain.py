@@ -267,8 +267,9 @@ class ProviderChainEvaluator:
         if result.matches_bonus_criteria and not policy.bonus_enabled:
             logger.debug("Model set matches_bonus_criteria but no bonus criteria are configured; bonus ignored")
         # Fact mode: code decides location and languages from the extracted facts. Outside it the facts are
-        # cleared, so nothing is stored that no preference asked for; likewise when a fact-mode answer reported
-        # no work mode at all (nothing is decided then: never a reject, never a WOW).
+        # cleared, so nothing is stored that no preference asked for; likewise when a fact-mode answer had no
+        # ``work_mode`` key at all (nothing is decided then: never a reject, never a WOW). An explicit null is
+        # read as ``unknown`` with the other facts kept (``facts_from_result``).
         fit = None
         facts = facts_from_result(result) if policy.extracts_facts else None
         if facts is not None:
