@@ -859,6 +859,31 @@ def test_an_answer_without_facts_shows_its_location_line():
     assert "\n   📍 Формат роботи не вказано · Munich — формат роботи не визначено (перевірте)\n" in chunk
 
 
+@pytest.mark.parametrize(
+    "fields, place",
+    [
+        # unknown work mode: the decision read only the job's own city
+        (dict(eval_work_mode="unknown", eval_office_city="Hamburg", location="Berlin, Germany",
+              eval_location_verdict="ok", eval_location_reason="unknown_city_ok"), "Berlin"),
+        (dict(eval_work_mode="unknown", eval_office_city="Berlin", location="Hamburg, Germany",
+              eval_location_verdict="unclear", eval_location_reason="unknown_city_outside"), "Hamburg"),
+        # remote: the country the remote decision read
+        (dict(eval_work_mode="remote", eval_office_city="Lisbon", location="Remote, Germany",
+              eval_location_verdict="mismatch", eval_location_reason="remote_country_outside"), "Germany"),
+        # hybrid: the office city
+        (dict(eval_work_mode="hybrid", eval_office_city="Porto", location="Lisbon, Portugal",
+              eval_location_verdict="ok", eval_location_reason="city_ok"), "Porto"),
+    ],
+)
+def test_fit_line_shows_the_place_the_decision_read(fields, place):
+    job = _fit_job(**fields)
+    text, _ = format_wow_alert(job, lang="en")
+    line = next(line for line in text.split("\n") if line.startswith("📍") and " — " in line)
+    assert f" · {place} — " in line
+    chunk = format_digest_chunks([job], "15.10.2026", lang="en")[0]
+    assert f" · {place} — " in chunk
+
+
 def test_an_answer_without_facts_under_languages_only_shows_no_fit_line():
     """Only languages set: the reason marks the missing facts, but there is no location verdict to show."""
     job = _fit_job(eval_work_mode=None, eval_office_city=None, eval_location_verdict=None,

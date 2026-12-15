@@ -20,13 +20,13 @@ from src.bot.countries import CountryMatch, resolve_country
 from src.bot.render import PAGE_SIZE, chunk_html, esc, paginate, render_apply
 from src.bot.updates import OutgoingMessage, Update
 from src.config import Settings
-from src.evaluator.places import display_place
 from src.evaluator.scoring import (
     CAUSE_DEALBREAKER,
     CAUSE_LANGUAGE,
     CAUSE_LOCATION,
     CAUSE_TITLE,
     LOCATION_REASONS,
+    fit_place,
     stored_reject_cause,
 )
 from src.filters.rules import CompiledRule, match_title
@@ -910,7 +910,7 @@ def _location_reason(job: JobPosting) -> str:
     if reason not in LOCATION_REASONS:
         return "location"
     mode = job.eval_work_mode if job.eval_work_mode in ("remote", "hybrid", "onsite") else "unknown"
-    place = display_place(job.eval_office_city, job.location)
+    place = fit_place(job)  # the place the decision read
     return f"{t(f'work_mode_{mode}', 'en')}{' · ' + place if place else ''}, {t(f'fit_reason_{reason}', 'en')}"
 
 

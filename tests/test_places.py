@@ -269,14 +269,15 @@ def test_job_country_location_wins_over_source_query():
 # --- display_place ---------------------------------------------------------------------------------
 
 
-def test_display_place():
-    assert display_place("Porto", "Lisbon, Lisbon, Portugal") == "Porto"
-    assert display_place("  ", "Lisbon, Lisbon, Portugal") == "Lisbon"
-    assert display_place(None, "Greater Munich Metropolitan Area") == "Munich"
-    assert display_place(None, "Portugal") == "Portugal"
-    assert display_place(None, "Remote, Deutschland") == "Germany"
-    assert display_place(None, "Remote") is None
-    assert display_place(None, None) is None
+def test_display_place_hybrid_and_onsite():
+    for mode in ("hybrid", "onsite"):
+        assert display_place("Porto", "Lisbon, Lisbon, Portugal", mode) == "Porto"
+        assert display_place("  ", "Lisbon, Lisbon, Portugal", mode) == "Lisbon"
+        assert display_place(None, "Greater Munich Metropolitan Area", mode) == "Munich"
+        assert display_place(None, "Portugal", mode) == "Portugal"
+        assert display_place(None, "Remote, Deutschland", mode) == "Germany"
+        assert display_place(None, "Remote", mode) is None
+        assert display_place(None, None, mode) is None
 
 
 @pytest.mark.parametrize(
@@ -291,7 +292,29 @@ def test_display_place():
     ],
 )
 def test_display_place_reads_the_office_city_like_the_decision(office_city, location, expected):
-    assert display_place(office_city, location) == expected
+    assert display_place(office_city, location, "hybrid") == expected
+
+
+@pytest.mark.parametrize(
+    "office_city, location, work_mode, source_query, expected",
+    [
+        # unknown work mode: the decision reads only the job's own city
+        ("Hamburg", "Berlin, Germany", "unknown", None, "Berlin"),
+        ("Berlin", "Hamburg, Germany", "unknown", None, "Hamburg"),
+        ("Berlin", "Germany", "unknown", None, "Germany"),  # no job city: the country the location names
+        ("Berlin", "Remote", "unknown", None, None),
+        # no facts (an answer without a work mode): the job's city, as for unknown
+        (None, "Munich, Bavaria, Germany", None, None, "Munich"),
+        (None, "Portugal", None, None, "Portugal"),
+        # remote: the country the remote decision read, never the office city
+        ("Lisbon", "Remote, Germany", "remote", None, "Germany"),
+        ("Lisbon", "Remote", "remote", None, "Portugal"),  # the office city's table country
+        (None, "Remote", "remote", "role=x;term=y;market=Austria|linkedin", "Austria"),
+        (None, "Remote", "remote", None, None),
+    ],
+)
+def test_display_place_shows_the_place_the_decision_read(office_city, location, work_mode, source_query, expected):
+    assert display_place(office_city, location, work_mode, source_query) == expected
 
 
 @pytest.mark.parametrize(

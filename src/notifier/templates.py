@@ -1,8 +1,7 @@
 import html
 from typing import Any, Dict, List, Optional, Tuple
-from src.evaluator.places import display_place
 from src.evaluator.schemas import WORK_MODES
-from src.evaluator.scoring import LOCATION_REASONS, REASON_FACTS_MISSING
+from src.evaluator.scoring import LOCATION_REASONS, REASON_FACTS_MISSING, fit_place
 from src.i18n import language_name, t
 from src.scraper.version_checker import VersionCheckResult
 from src.storage.models import JobPosting
@@ -66,7 +65,7 @@ def _location_fit_line(job: JobPosting, lang: Optional[str]) -> Optional[str]:
     if not job.eval_location_verdict or reason not in LOCATION_REASONS:
         return None
     mode = job.eval_work_mode if job.eval_work_mode in WORK_MODES else "unknown"
-    place = display_place(job.eval_office_city, job.location)
+    place = fit_place(job)  # the place the decision read
     return t(
         "fit_location_line",
         lang,

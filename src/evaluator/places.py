@@ -253,11 +253,29 @@ def place_city(office_city: Optional[str], location: Optional[str]) -> Optional[
     return place_city_and_country(office_city, location)[0]
 
 
-def display_place(office_city: Optional[str], location: Optional[str]) -> Optional[str]:
-    """Where the job is, for display: the city the decision reads (``place_city``), else the country the
-    location (then the office city) names."""
-    city = place_city(office_city, location)
-    if city:
-        return city
-    country = location_country(location) or location_country(office_city)
+def display_place(
+    office_city: Optional[str],
+    location: Optional[str],
+    work_mode: Optional[str],
+    source_query: Optional[str] = None,
+) -> Optional[str]:
+    """Where the job is, for display: the place the location decision read for ``work_mode``.
+
+    ``hybrid`` / ``onsite``: the city the decision reads (``place_city``), else the country the location
+    (then the office city) names. ``remote``: the country the remote decision reads (``job_country``), never
+    an office city. Anything else (``unknown``, or None for a row without facts): the job's own city, else
+    the country the location names.
+    """
+    if work_mode == "remote":
+        country = job_country(location, office_city, source_query)
+    elif work_mode in ("hybrid", "onsite"):
+        city = place_city(office_city, location)
+        if city:
+            return city
+        country = location_country(location) or location_country(office_city)
+    else:
+        city = job_city(location)
+        if city:
+            return city
+        country = location_country(location)
     return COUNTRIES[country].name if country is not None else None

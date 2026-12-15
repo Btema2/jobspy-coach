@@ -1171,6 +1171,20 @@ def test_rejected_groups_by_cause_with_examples_and_hint(router, db, store):
     assert "<only>" not in reply
 
 
+def test_rejected_shows_the_place_the_decision_read(router, db):
+    _reject(db, 1, "Remote role", eval_reject_cause="location", eval_work_mode="remote", eval_office_city="Lisbon",
+            location="Remote, Germany", eval_location_verdict="mismatch",
+            eval_location_reason="remote_country_outside")
+    # unknown work mode on a board-verified remote job: decided as remote, so the remote country shows
+    _reject(db, 2, "Verified role", eval_reject_cause="location", eval_work_mode="unknown",
+            eval_office_city="Lisbon", location="Remote, Austria", eval_location_verdict="mismatch",
+            eval_location_reason="remote_country_outside")
+    reply = send(router, "/rejected")
+    assert "  - Remote role — Example Co: Remote · Germany, remote outside your countries" in reply
+    assert "  - Verified role — Example Co: Work mode not stated · Austria, remote outside your countries" in reply
+    assert "Lisbon" not in reply
+
+
 def test_rejected_escapes_titles_and_places(router, db):
     _reject(db, 1, "<i>Role</i> & co", company="<b>Corp</b>", eval_reject_cause="location", eval_work_mode="hybrid",
             eval_office_city="Lisbon <HQ>", eval_location_verdict="mismatch", eval_location_reason="city_outside")

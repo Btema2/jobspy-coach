@@ -14,7 +14,14 @@ them under their old names.
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-from src.evaluator.places import city_matches, job_city, job_country, location_country, place_city_and_country
+from src.evaluator.places import (
+    city_matches,
+    display_place,
+    job_city,
+    job_country,
+    location_country,
+    place_city_and_country,
+)
 from src.evaluator.schemas import WORK_MODES, RequiredLanguageFact
 from src.filters.rules import CompiledRule
 
@@ -54,6 +61,10 @@ LOCATION_REASONS = (
     REASON_ONSITE_NOT_WANTED, REASON_CITY_OK, REASON_CITY_OUTSIDE, REASON_CITY_UNKNOWN,
     REASON_UNKNOWN_CITY_OK, REASON_UNKNOWN_CITY_OUTSIDE, REASON_UNKNOWN_NO_CITY, REASON_FACTS_MISSING,
 )
+# Reasons of the remote decision (also reached by ``unknown`` on a board-verified remote job).
+REMOTE_REASONS = frozenset({
+    REASON_REMOTE_OK, REASON_REMOTE_NOT_WANTED, REASON_REMOTE_COUNTRY_OUTSIDE, REASON_REMOTE_COUNTRY_UNKNOWN,
+})
 
 # Language verdicts (per required language and for the job: the worst one).
 LANGUAGE_OK = "ok"
@@ -267,6 +278,21 @@ def facts_missing_fit(policy: ScoringPolicy) -> Optional[FitDecision]:
         reject=False,
         check_location=True,
         stretch=False,
+    )
+
+
+def fit_place(job: Any) -> Optional[str]:
+    """The place the stored location decision read, for display (``places.display_place``): the remote
+    country for a remote reason (also ``unknown`` on a board-verified remote job), the office city (else the
+    job city) for hybrid / on-site, the job's own city for ``unknown`` and for a row without facts."""
+    mode = getattr(job, "eval_work_mode", None)
+    if getattr(job, "eval_location_reason", None) in REMOTE_REASONS:
+        mode = "remote"
+    return display_place(
+        getattr(job, "eval_office_city", None),
+        getattr(job, "location", None),
+        mode,
+        getattr(job, "source_query", None),
     )
 
 

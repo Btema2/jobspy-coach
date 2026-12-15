@@ -455,6 +455,31 @@ def test_stored_fit():
     assert stored_fit(with_facts, _policy()) is None
 
 
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        (dict(eval_work_mode="unknown", eval_office_city="Hamburg", location="Berlin, Germany",
+              eval_location_reason="unknown_city_ok"), "Berlin"),
+        (dict(eval_work_mode="unknown", eval_office_city="Berlin", location="Hamburg, Germany",
+              eval_location_reason="unknown_city_outside"), "Hamburg"),
+        (dict(eval_work_mode="remote", eval_office_city="Lisbon", location="Remote, Germany",
+              eval_location_reason="remote_country_outside"), "Germany"),
+        # unknown on a board-verified remote job was decided as remote: the remote country shows
+        (dict(eval_work_mode="unknown", eval_office_city="Lisbon", location="Remote, Germany",
+              eval_location_reason="remote_country_outside"), "Germany"),
+        (dict(eval_work_mode="onsite", eval_office_city="Munich, Germany", location="United States",
+              eval_location_reason="city_ok"), "Munich"),
+        # no facts: the job's city
+        (dict(eval_work_mode=None, eval_office_city=None, location="Munich, Bavaria, Germany",
+              eval_location_reason="facts_missing"), "Munich"),
+    ],
+)
+def test_fit_place_is_the_place_the_decision_read(fields, expected):
+    from src.evaluator.scoring import fit_place
+
+    assert fit_place(_job(**fields)) == expected
+
+
 def test_facts_from_job():
     assert facts_from_job(_job()) is None
     job = _job(
